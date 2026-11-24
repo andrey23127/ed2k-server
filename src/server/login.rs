@@ -499,6 +499,12 @@ pub fn build_server_ident(cfg: &Config, state: &ServerState, client: &ClientHand
         if status != 0 {
             tags.push(Tag::byte(ST_IPV6_STATUS, TagValue::U8(status)));
         }
+        // ST_IPV6_CALLBACK (issue #62): the server takes the IPv6 callback.
+        // Only to a client that announced IPv6; every other SERVERIDENT is
+        // byte-identical to the one before.
+        if ipv6_callback_offered(state, client) {
+            tags.push(Tag::byte(ST_IPV6_CALLBACK, TagValue::U8(IPV6CB_CALLBACK)));
+        }
     }
     // ST_NATT_TOKEN (issue #40): the session's NAT-T token, sent over this
     // session's TCP only. A 0x9F that proves it (ST_NATT_PROOF, see
@@ -560,6 +566,32 @@ pub(crate) const ST_NATT_TOKEN: u8 = 0xAC;
 /// instead of the token (issue #40). Free in eMule, eMuleQt, aMule and
 /// eNode-go.
 pub(crate) const ST_NATT_PROOF: u8 = 0xA9;
+/// `ST_IPV6_CALLBACK` — u8 feature bits of the IPv6 server callback (issue
+/// #62); bit 0 (`IPV6CB_CALLBACK`) says the server takes `0x64` and `0x65` and
+/// sends `0x26`. A basic-type tag, so a parser that does not know it skips it.
+/// 0xAA: next to the other IPv6 tags and free in eMule, aMule, eMuleQt and the
+/// tags eNode-go uses (0xA8, 0xAD, 0xAF). A proposal, to be agreed with
+/// eNode-go (ModderMule/eNode-go#2): the value is the one thing to change here.
+pub(crate) const ST_IPV6_CALLBACK: u8 = 0xAA;
+/// `ST_IPV6_CALLBACK` bit 0: IPv6 callback.
+pub(crate) const IPV6CB_CALLBACK: u8 = 0x01;
+
+/// Does this server offer the IPv6 callback to `client` (issue #62)?
+///
+/// The rule is that nothing new goes to a client that has not announced the
+/// extension: only a client that sent `CT_MOD_IP_V6` or came over IPv6
+/// (`ipv6_capable`, the same gate as `ST_IPV6_STATUS`) is told. And only while
+/// the server can keep its promise: it forwards an address only after its own
+/// dial-back, so without an active `ipv6_probe` every request would fail, and
+/// saying nothing is better than inviting them.
+pub fn ipv6_callback_offered(state: &ServerState, client: &ClientHandle) -> bool {
+    let live = state.live_cfg.load();
+    live.network.ipv6_callback
+        && live.network.ipv6_publish_sources
+        && client.ipv6_capable
+        && crate::server::ipv6_probe::active(state)
+}
+
 /// The server holds a public IPv6 for this session.
 pub(crate) const IPV6ST_HAVE: u8 = 0x01;
 /// That address is treated as reachable and the client is published as a v6

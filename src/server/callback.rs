@@ -12,13 +12,24 @@
 //! The LowID client then opens a direct outbound TCP connection to the HighID.
 //!
 //! Note: LowID↔LowID connections use the separate NAT traversal mechanism (§3.12).
+//!
+//! IPv6 callback (issue #62): the twin of the above for a LowID requester whose
+//! IPv6 was dialled back successfully and a LowID target whose IPv6 takes no
+//! inbound connections. The requester sends `OP_IPV6_CALLBACK_REQUEST` (0x64,
+//! `<target LowID 4>`), only to a server that announced `ST_IPV6_CALLBACK`; the
+//! target sends `OP_IPV6_CALLBACK_OPTIN` (0x65) to say it can take
+//! `OP_IPV6_CALLBACKREQUESTED` (0x26, `<ipv6 16><port 2>` plus crypt options and
+//! user hash, as 0x35). Whenever the server does not forward, the requester
+//! gets `OP_CALLBACK_FAIL` at once and can try the hole punch (0x60) without
+//! waiting for a timeout. `0x1C` from a LowID stays ignored: right for old
+//! clients, and no client sends it.
 
 use crate::proto::{opcodes::*, CryptStream, Ed2kCodec, Frame};
 use crate::state::{ClientHandle, ServerState};
 use anyhow::Result;
 use bytes::{BufMut, BytesMut};
 use futures::SinkExt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use tokio_util::codec::Framed;
 
@@ -136,6 +147,177 @@ fn build_callbackrequested(ip: IpAddr, port: u16, crypt: Option<(u8, [u8; 16])>)
     Frame::new(OP_CALLBACKREQUESTED, payload.to_vec())
 }
 
+/// Why an IPv6 callback request was not forwarded (issue #62). Every one of
+/// them is answered with `OP_CALLBACK_FAIL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6CallbackRefusal {
+    /// Off, or the server cannot keep its promise (no active dial-back), or
+    /// the requester never announced IPv6.
+    NotOffered,
+    /// A HighID requester has the classic callback.
+    RequesterHighId,
+    /// The requester's IPv6 did not pass the server's dial-back, so the
+    /// target would be aimed at an address nobody checked.
+    RequesterNotVerified,
+    /// The request names the requester itself.
+    SelfTarget,
+    /// The target left, or never was.
+    TargetGone,
+    /// The target has not sent `OP_IPV6_CALLBACK_OPTIN`: eMuleAI sends
+    /// `CT_MOD_IP_V6` and cannot handle 0x26, so the capability is declared,
+    /// not implied.
+    TargetNotOptedIn,
+    /// The target's connection could not take the frame (full, or gone).
+    TargetUnreachable,
+}
+
+impl Ipv6CallbackRefusal {
+    /// The counter on the Blocks tab. Fixed cardinality.
+    pub fn counter(self) -> &'static str {
+        match self {
+            Self::NotOffered => "ipv6_callback_refused_not_offered",
+            Self::RequesterHighId => "ipv6_callback_refused_requester_highid",
+            Self::RequesterNotVerified => "ipv6_callback_refused_unverified",
+            Self::SelfTarget => "ipv6_callback_refused_self",
+            Self::TargetGone => "ipv6_callback_refused_target_gone",
+            Self::TargetNotOptedIn => "ipv6_callback_refused_target_not_opted_in",
+            Self::TargetUnreachable => "ipv6_callback_refused_target_unreachable",
+        }
+    }
+}
+
+/// Decide an `OP_IPV6_CALLBACK_REQUEST`: the target and the address to hand it,
+/// or the reason not to (issue #62).
+///
+/// The address is the requester's own IPv6, and only one that answered the
+/// server's dial-back as that client (`ST_IPV6_STATUS` `0x07`): the target
+/// dials whatever it is given, so an address that is only the requester's word
+/// would let anyone aim a crowd of clients at a host of their choice.
+pub fn plan_ipv6_callback(
+    state: &ServerState,
+    requester: &ClientHandle,
+    target_id: u32,
+) -> Result<(ClientHandle, Ipv6Addr), Ipv6CallbackRefusal> {
+    use Ipv6CallbackRefusal::*;
+    if !crate::server::login::ipv6_callback_offered(state, requester) {
+        return Err(NotOffered);
+    }
+    if requester.is_high_id {
+        return Err(RequesterHighId);
+    }
+    let Some(addr) = requester.ipv6 else {
+        return Err(RequesterNotVerified);
+    };
+    if crate::server::ipv6_probe::verdict(state, &requester.user_hash, addr) != Some(true) {
+        return Err(RequesterNotVerified);
+    }
+    let Some(target) = state.client_by_assigned_id(target_id) else {
+        return Err(TargetGone);
+    };
+    if target.user_hash == requester.user_hash {
+        return Err(SelfTarget);
+    }
+    if !state.ipv6_callback_optin.contains(&target.user_hash) {
+        return Err(TargetNotOptedIn);
+    }
+    Ok((target, addr))
+}
+
+/// Handle `OP_IPV6_CALLBACK_REQUEST` from a client (issue #62).
+pub async fn handle_ipv6_callback_request(
+    state: &ServerState,
+    requester: &ClientHandle,
+    target_id: u32,
+    framed: &mut Framed<CryptStream, Ed2kCodec>,
+) -> Result<()> {
+    let refusal = match plan_ipv6_callback(state, requester, target_id) {
+        Ok((target, addr)) => {
+            let frame = build_ipv6_callbackrequested(
+                addr,
+                requester.port,
+                callback_crypt(requester, &target),
+            );
+            let outcome = target.send_frame(frame);
+            state
+                .admission
+                .push
+                .note(crate::admission::PushKind::Callback, outcome);
+            if outcome == crate::admission::PushOutcome::Queued {
+                crate::server::holepunch::count(state, "ipv6_callback_forwarded");
+                debug!(
+                    requester = %requester.ip,
+                    target_id,
+                    target_ip = %target.ip,
+                    "IPv6 callback forwarded"
+                );
+                return Ok(());
+            }
+            Ipv6CallbackRefusal::TargetUnreachable
+        }
+        Err(why) => why,
+    };
+    crate::server::holepunch::count(state, refusal.counter());
+    debug!(
+        requester = %requester.ip,
+        target_id,
+        ?refusal,
+        "IPv6 callback refused"
+    );
+    framed.send(Frame::new(OP_CALLBACK_FAIL, vec![])).await?;
+    Ok(())
+}
+
+/// What an `OP_IPV6_CALLBACK_OPTIN` did (issue #62).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6CallbackOptIn {
+    OptedIn,
+    OptedOut,
+    /// Not offered to this client: ignored, as an unknown opcode is.
+    Ignored,
+}
+
+/// Apply an `OP_IPV6_CALLBACK_OPTIN`. The payload is empty (opt in) or one
+/// feature byte whose bit 0 (`IPV6CB_CALLBACK`) opts in when set and out when
+/// clear. A client the server never announced the extension to is ignored.
+pub fn apply_ipv6_callback_optin(
+    state: &ServerState,
+    client: &ClientHandle,
+    payload: &[u8],
+) -> Ipv6CallbackOptIn {
+    if !crate::server::login::ipv6_callback_offered(state, client) {
+        return Ipv6CallbackOptIn::Ignored;
+    }
+    let features = payload
+        .first()
+        .copied()
+        .unwrap_or(crate::server::login::IPV6CB_CALLBACK);
+    if features & crate::server::login::IPV6CB_CALLBACK != 0 {
+        state.ipv6_callback_optin.insert(client.user_hash);
+        Ipv6CallbackOptIn::OptedIn
+    } else {
+        state.ipv6_callback_optin.remove(&client.user_hash);
+        Ipv6CallbackOptIn::OptedOut
+    }
+}
+
+/// `OP_IPV6_CALLBACKREQUESTED`: `<ipv6 16><port 2>` and, when both sides
+/// obfuscate, `<crypt options 1><user hash 16>` as in `OP_CALLBACKREQUESTED`.
+/// A parser that reads only the first 18 bytes still works.
+fn build_ipv6_callbackrequested(
+    addr: Ipv6Addr,
+    port: u16,
+    crypt: Option<(u8, [u8; 16])>,
+) -> Frame {
+    let mut payload = BytesMut::with_capacity(35);
+    payload.put_slice(&addr.octets());
+    payload.put_u16_le(port);
+    if let Some((options, hash)) = crypt {
+        payload.put_u8(options);
+        payload.put_slice(&hash);
+    }
+    Frame::new(OP_IPV6_CALLBACKREQUESTED, payload.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +381,269 @@ mod tests {
         // Either side without obfuscation: the 6-byte form, as Lugdunum.
         assert_eq!(callback_crypt(&client(sr, 1), &client(0x0019, 2)), None);
         assert_eq!(callback_crypt(&client(0x0019, 1), &client(sr, 2)), None);
+    }
+
+    // ── IPv6 callback (issue #62) ───────────────────────────────────────────
+
+    #[test]
+    fn ipv6_callbackrequested_format() {
+        let a: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let frame = build_ipv6_callbackrequested(a, 4662, None);
+        assert_eq!(frame.opcode, OP_IPV6_CALLBACKREQUESTED);
+        assert_eq!(frame.opcode, 0x26);
+        // <ipv6 16><port 2>: all a minimal parser reads.
+        assert_eq!(frame.payload.len(), 18);
+        assert_eq!(&frame.payload[..16], &a.octets());
+        assert_eq!(&frame.payload[16..18], &[0x36, 0x12]);
+
+        // Long form, as 0x35: options at 18, user hash at 19..35.
+        let frame = build_ipv6_callbackrequested(a, 4662, Some((0x03, [0xAB; 16])));
+        assert_eq!(frame.payload.len(), 35);
+        assert_eq!(&frame.payload[..18], &build_ipv6_callbackrequested(a, 4662, None).payload[..]);
+        assert_eq!(frame.payload[18], 0x03);
+        assert_eq!(&frame.payload[19..35], &[0xAB; 16]);
+    }
+
+    #[test]
+    fn the_ipv6_callback_opcodes_are_free_and_distinct() {
+        // Client→server: 0x60..0x63 are taken (hole punch, IPv6 update).
+        assert_eq!(OP_IPV6_CALLBACK_REQUEST, 0x64);
+        assert_eq!(OP_IPV6_CALLBACK_OPTIN, 0x65);
+        let taken = [
+            OP_LOWID_HOLEPUNCH_REQUEST,
+            OP_LOWID_HOLEPUNCH_INFO,
+            OP_LOWID_HOLEPUNCH_FAIL,
+            OP_IPV6_UPDATE,
+        ];
+        for op in [OP_IPV6_CALLBACK_REQUEST, OP_IPV6_CALLBACK_OPTIN] {
+            assert!(!taken.contains(&op));
+        }
+        assert_ne!(OP_IPV6_CALLBACK_REQUEST, OP_IPV6_CALLBACK_OPTIN);
+        // Server→client 0x26 is clear of every server opcode in use.
+        for op in [
+            OP_REJECT,
+            OP_SERVERLIST,
+            OP_SEARCHRESULT,
+            OP_SERVERSTATUS,
+            OP_CALLBACKREQUESTED,
+            OP_CALLBACK_FAIL,
+            OP_SERVERMESSAGE,
+            OP_IDCHANGE,
+            OP_SERVERIDENT,
+            OP_FOUNDSOURCES,
+            OP_FOUNDSOURCES_OBFU,
+        ] {
+            assert_ne!(OP_IPV6_CALLBACKREQUESTED, op);
+        }
+        // And the tag is none of the ones this server or eNode-go use.
+        use crate::server::login::ST_IPV6_CALLBACK;
+        for t in [0xA8u8, 0xA9, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF] {
+            assert_ne!(ST_IPV6_CALLBACK, t);
+        }
+    }
+
+    fn state_with_probe() -> ServerState {
+        let s = ServerState::for_test();
+        let mut cfg = (**s.live_cfg.load()).clone();
+        cfg.network.ipv6_publish_sources = true;
+        cfg.network.ipv6_probe = true;
+        cfg.network.ipv6_callback = true;
+        s.live_cfg.store(std::sync::Arc::new(cfg));
+        s.ipv6_route.store(true, std::sync::atomic::Ordering::Relaxed);
+        s
+    }
+
+    /// A LowID requester with a dialled-back IPv6.
+    fn verified_requester(s: &ServerState) -> ClientHandle {
+        let a: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let mut r = client(0x0200, 1);
+        r.is_high_id = false;
+        r.assigned_id = 0x0000_1001;
+        r.ipv6_capable = true;
+        r.ipv6 = Some(a);
+        s.ipv6_probe.insert(
+            r.user_hash,
+            crate::server::ipv6_probe::Probe {
+                addr: a,
+                verdict: Some(true),
+                at: std::time::Instant::now(),
+                dials: 1,
+            },
+        );
+        s.clients.insert(r.user_hash, r.clone());
+        s.index_client_id(r.assigned_id, r.user_hash);
+        r
+    }
+
+    fn opted_in_target(s: &ServerState) -> ClientHandle {
+        let mut t = client(0x0200, 2);
+        t.is_high_id = false;
+        t.assigned_id = 0x0000_2002;
+        t.ipv6_capable = true;
+        s.clients.insert(t.user_hash, t.clone());
+        s.index_client_id(t.assigned_id, t.user_hash);
+        s.ipv6_callback_optin.insert(t.user_hash);
+        t
+    }
+
+    #[test]
+    fn a_verified_requester_and_an_opted_in_target_are_forwarded() {
+        let s = state_with_probe();
+        let r = verified_requester(&s);
+        let t = opted_in_target(&s);
+        let (target, addr) = plan_ipv6_callback(&s, &r, t.assigned_id).unwrap();
+        assert_eq!(target.user_hash, t.user_hash);
+        assert_eq!(Some(addr), r.ipv6);
+    }
+
+    #[test]
+    fn every_other_case_is_refused_so_the_requester_can_punch_at_once() {
+        use Ipv6CallbackRefusal::*;
+        let s = state_with_probe();
+        let r = verified_requester(&s);
+        let t = opted_in_target(&s);
+
+        // The target never opted in.
+        s.ipv6_callback_optin.remove(&t.user_hash);
+        assert_eq!(plan_ipv6_callback(&s, &r, t.assigned_id).unwrap_err(), TargetNotOptedIn);
+        s.ipv6_callback_optin.insert(t.user_hash);
+
+        // The target is gone.
+        assert_eq!(plan_ipv6_callback(&s, &r, 0x0000_9999).unwrap_err(), TargetGone);
+
+        // The requester asks for itself.
+        assert_eq!(plan_ipv6_callback(&s, &r, r.assigned_id).unwrap_err(), SelfTarget);
+
+        // A HighID requester has the classic callback.
+        let mut hi = r.clone();
+        hi.is_high_id = true;
+        assert_eq!(plan_ipv6_callback(&s, &hi, t.assigned_id).unwrap_err(), RequesterHighId);
+
+        // An address that failed its dial-back, or has no verdict yet, is never
+        // handed to a target.
+        for verdict in [Some(false), None] {
+            s.ipv6_probe.get_mut(&r.user_hash).unwrap().verdict = verdict;
+            assert_eq!(
+                plan_ipv6_callback(&s, &r, t.assigned_id).unwrap_err(),
+                RequesterNotVerified
+            );
+        }
+        s.ipv6_probe.get_mut(&r.user_hash).unwrap().verdict = Some(true);
+
+        // The probe verdict is about one address: another one is not covered.
+        let mut moved = r.clone();
+        moved.ipv6 = Some("2001:db8::8".parse().unwrap());
+        assert_eq!(
+            plan_ipv6_callback(&s, &moved, t.assigned_id).unwrap_err(),
+            RequesterNotVerified
+        );
+
+        // A requester that never announced IPv6.
+        let mut plain = r.clone();
+        plain.ipv6_capable = false;
+        assert_eq!(plan_ipv6_callback(&s, &plain, t.assigned_id).unwrap_err(), NotOffered);
+    }
+
+    #[test]
+    fn without_the_dial_back_nothing_is_forwarded_or_offered() {
+        use Ipv6CallbackRefusal::*;
+        let s = state_with_probe();
+        let r = verified_requester(&s);
+        let t = opted_in_target(&s);
+        let set = |f: &dyn Fn(&mut crate::config::Config)| {
+            let mut cfg = (**s.live_cfg.load()).clone();
+            f(&mut cfg);
+            s.live_cfg.store(std::sync::Arc::new(cfg));
+        };
+        // ipv6_probe off: an address is only the client's word.
+        set(&|c| c.network.ipv6_probe = false);
+        assert_eq!(plan_ipv6_callback(&s, &r, t.assigned_id).unwrap_err(), NotOffered);
+        assert!(!crate::server::login::ipv6_callback_offered(&s, &r));
+        set(&|c| c.network.ipv6_probe = true);
+        // No IPv6 route on this host: the probe is not in force.
+        s.ipv6_route.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(plan_ipv6_callback(&s, &r, t.assigned_id).unwrap_err(), NotOffered);
+        s.ipv6_route.store(true, std::sync::atomic::Ordering::Relaxed);
+        // The switch itself.
+        set(&|c| c.network.ipv6_callback = false);
+        assert_eq!(plan_ipv6_callback(&s, &r, t.assigned_id).unwrap_err(), NotOffered);
+        set(&|c| c.network.ipv6_callback = true);
+        assert!(plan_ipv6_callback(&s, &r, t.assigned_id).is_ok());
+    }
+
+    #[test]
+    fn opt_in_is_taken_only_from_a_client_that_was_offered_it() {
+        let s = state_with_probe();
+        let t = opted_in_target(&s);
+        s.ipv6_callback_optin.remove(&t.user_hash);
+
+        // Empty payload and a feature byte with bit 0 both opt in.
+        assert_eq!(apply_ipv6_callback_optin(&s, &t, &[]), Ipv6CallbackOptIn::OptedIn);
+        assert!(s.ipv6_callback_optin.contains(&t.user_hash));
+        // Bit 0 clear withdraws.
+        assert_eq!(apply_ipv6_callback_optin(&s, &t, &[0x00]), Ipv6CallbackOptIn::OptedOut);
+        assert!(!s.ipv6_callback_optin.contains(&t.user_hash));
+        assert_eq!(apply_ipv6_callback_optin(&s, &t, &[0x01]), Ipv6CallbackOptIn::OptedIn);
+        // Other bits are for later features and do not matter here.
+        assert_eq!(apply_ipv6_callback_optin(&s, &t, &[0xFE]), Ipv6CallbackOptIn::OptedOut);
+
+        // A client that did not announce IPv6 was never offered it: ignored.
+        let mut old = t.clone();
+        old.ipv6_capable = false;
+        old.user_hash = [9; 16];
+        assert_eq!(apply_ipv6_callback_optin(&s, &old, &[]), Ipv6CallbackOptIn::Ignored);
+        assert!(!s.ipv6_callback_optin.contains(&old.user_hash));
+    }
+
+    #[test]
+    fn the_announcement_goes_only_to_a_client_that_announced_ipv6() {
+        use crate::server::login::{ipv6_callback_offered, IPV6CB_CALLBACK, ST_IPV6_CALLBACK};
+        assert_eq!(IPV6CB_CALLBACK, 0x01);
+        let s = state_with_probe();
+        let mut c = client(0x0200, 3);
+        c.ipv6_capable = true;
+        assert!(ipv6_callback_offered(&s, &c));
+        c.ipv6_capable = false;
+        assert!(!ipv6_callback_offered(&s, &c));
+        let _ = ST_IPV6_CALLBACK;
+    }
+
+    #[test]
+    fn serverident_carries_the_announcement_only_where_it_is_offered() {
+        use crate::proto::tags::read_tag_list;
+        use crate::proto::TagValue;
+        use crate::server::login::{build_server_ident, IPV6CB_CALLBACK, ST_IPV6_CALLBACK};
+        let s = state_with_probe();
+        let live = s.live_cfg.load_full();
+        // hash 16 + ip 4 + port 2, then the tag count and the tags.
+        let tag_of = |c: &ClientHandle| {
+            let f = build_server_ident(&live, &s, c);
+            let mut buf: &[u8] = &f.payload[22..];
+            let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            buf = &buf[4..];
+            read_tag_list(&mut buf, n)
+                .into_iter()
+                .find(|t| t.name.as_byte() == Some(ST_IPV6_CALLBACK))
+                .map(|t| t.value)
+        };
+        let mut c = client(0x0200, 3);
+        c.ipv6_capable = true;
+        assert_eq!(tag_of(&c), Some(TagValue::U8(IPV6CB_CALLBACK)));
+        // No announcement of IPv6, no new tag: the SERVERIDENT is the old one.
+        c.ipv6_capable = false;
+        assert_eq!(tag_of(&c), None);
+        // And none while the server could not keep the promise.
+        c.ipv6_capable = true;
+        let mut cfg = (**s.live_cfg.load()).clone();
+        cfg.network.ipv6_callback = false;
+        s.live_cfg.store(std::sync::Arc::new(cfg));
+        let live2 = s.live_cfg.load_full();
+        let f = build_server_ident(&live2, &s, &c);
+        let mut buf: &[u8] = &f.payload[22..];
+        let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        buf = &buf[4..];
+        assert!(read_tag_list(&mut buf, n)
+            .iter()
+            .all(|t| t.name.as_byte() != Some(ST_IPV6_CALLBACK)));
     }
 }

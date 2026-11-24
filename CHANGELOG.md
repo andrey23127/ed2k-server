@@ -2,6 +2,36 @@
 
 Earlier releases are described in their release commit messages.
 
+## Unreleased
+
+### IPv6 callback: a LowID requester called back over IPv6 (issue #62)
+
+The IPv6 twin of the classic server callback, for the one pair that had
+only the IPv4 hole punch: a LowID source whose IPv6 takes no inbound
+connections and a LowID requester whose IPv6 does. The rule throughout is
+that nothing new goes to a client that has not announced the extension.
+
+- `OP_SERVERIDENT` carries `ST_IPV6_CALLBACK` (`0xAA`, u8, bit 0) to a
+  client that sent `CT_MOD_IP_V6` or came over IPv6, while the server can
+  keep the promise (`ipv6_publish_sources` and an active `ipv6_probe`).
+- The target opts in with `OP_IPV6_CALLBACK_OPTIN` (`0x65`); the server
+  sends `OP_IPV6_CALLBACKREQUESTED` (`0x26`, `<ipv6 16><port 2>` and, when
+  both obfuscate, `<crypt options 1><user hash 16>`) only to a target that
+  has. The opt-in lasts the session.
+- The requester asks with `OP_IPV6_CALLBACK_REQUEST` (`0x64`,
+  `<target LowID 4>`). `0x1C` from a LowID stays ignored.
+- Whenever the server does not forward (target gone or not opted in,
+  requester HighID, requester's IPv6 not dialled back, dial-back off, relay
+  allowance used up) it answers `OP_CALLBACK_FAIL`, so the requester can
+  try `0x60` at once. Only an IPv6 that passed the dial-back
+  (`ST_IPV6_STATUS` `0x07`) is ever handed to a target. Counters:
+  `ipv6_callback_forwarded`, `ipv6_callback_refused_*`.
+- New key `network.ipv6_callback` (on, live).
+
+The opcode and tag values (`0x64`, `0x65`, `0xAA`) are this server's
+proposal and are to be agreed with eNode-go (ModderMule/eNode-go#2); `0x26`
+is the one eNode-go already uses.
+
 ## 0.9.90
 
 ### Gossip: a server that is also a client can register

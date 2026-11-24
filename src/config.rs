@@ -1145,6 +1145,17 @@ pub struct NetworkConfig {
     /// before. Default on.
     #[serde(default = "default_true")]
     pub ipv6_probe: bool,
+
+    /// IPv6 server callback (issue #62): a LowID requester whose IPv6 was
+    /// dialled back successfully can have a LowID target dial it over TCP
+    /// (`OP_IPV6_CALLBACK_REQUEST` 0x64 → `OP_IPV6_CALLBACKREQUESTED` 0x26).
+    /// Announced in `OP_SERVERIDENT` (`ST_IPV6_CALLBACK`) only to a client that
+    /// sent `CT_MOD_IP_V6` or came over IPv6. In force only with
+    /// `ipv6_publish_sources` and an active `ipv6_probe`: the server forwards
+    /// only an address that answered it as that client, and otherwise replies
+    /// `OP_CALLBACK_FAIL`. Default on.
+    #[serde(default = "default_true")]
+    pub ipv6_callback: bool,
 }
 
 fn default_listen_ip6() -> String {

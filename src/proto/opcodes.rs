@@ -50,6 +50,21 @@ pub const OP_LOWID_HOLEPUNCH_FAIL: u8 = 0x62;
 //   payload: 16 raw bytes, the new address, or all zeros to withdraw it.
 // Sent only to a server that set `SRVFLG_IPV6_UPDATE` in OP_IDCHANGE.
 pub const OP_IPV6_UPDATE: u8 = 0x63;
+// Client→server (issue #62): a LowID requester asks the server to have a
+// target dial the requester's IPv6 over plain TCP. The IPv6 twin of the
+// classic callback, for the one pair the IPv4 hole punch (0x60) alone covers:
+// a LowID source whose IPv6 takes no inbound connections and a LowID requester
+// whose IPv6 does.
+//   payload: target_id(4)
+// Sent only to a server that announced `ST_IPV6_CALLBACK`. Not `0x1C` from a
+// LowID, which stays ignored: other servers punish it.
+pub const OP_IPV6_CALLBACK_REQUEST: u8 = 0x64;
+// Client→server (issue #62): the target opts in to receive `0x26`.
+//   payload: optional features(1), bit 0 = IPv6 callback; empty = bit 0 set.
+//            A byte with bit 0 clear withdraws the opt-in.
+// Sent only to a server that announced `ST_IPV6_CALLBACK`; the server sends
+// `0x26` only to a target that has done so.
+pub const OP_IPV6_CALLBACK_OPTIN: u8 = 0x65;
 
 // Server → Client (TCP)
 pub const OP_REJECT: u8 = 0x05;
@@ -58,6 +73,11 @@ pub const OP_SEARCHRESULT: u8 = 0x33;
 pub const OP_SERVERSTATUS: u8 = 0x34;
 pub const OP_CALLBACKREQUESTED: u8 = 0x35;
 pub const OP_CALLBACK_FAIL: u8 = 0x36;
+/// Server→target (issue #62): dial this IPv6 over plain TCP, as `0x35` says to
+/// dial an IPv4. Payload `<ipv6 16><port 2>` and, when both sides obfuscate,
+/// `<crypt options 1><user hash 16>`, the layout of `0x35`. The first 18 bytes
+/// are all a minimal parser needs. The same opcode eNode-go uses for it.
+pub const OP_IPV6_CALLBACKREQUESTED: u8 = 0x26;
 pub const OP_SERVERMESSAGE: u8 = 0x38;
 pub const OP_IDCHANGE: u8 = 0x40;
 pub const OP_SERVERIDENT: u8 = 0x41;
@@ -265,6 +285,8 @@ pub fn opcode_name_c2s(op: u8) -> &'static str {
         OP_GETSOURCES_OBFU => "GETSOURCES_OBFU",
         OP_LOWID_HOLEPUNCH_REQUEST => "LOWID_HOLEPUNCH_REQUEST",
         OP_IPV6_UPDATE => "IPV6_UPDATE",
+        OP_IPV6_CALLBACK_REQUEST => "IPV6_CALLBACK_REQUEST",
+        OP_IPV6_CALLBACK_OPTIN => "IPV6_CALLBACK_OPTIN",
         _ => "UNKNOWN",
     }
 }

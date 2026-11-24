@@ -578,6 +578,9 @@ pub struct ServerState {
     /// The dial-back of each client's IPv6 (issue #43): the address it is
     /// about and its verdict. Removed with the session.
     pub ipv6_probe: DashMap<UserHash, crate::server::ipv6_probe::Probe>,
+    /// Sessions that opted in to `OP_IPV6_CALLBACKREQUESTED` (issue #62). A
+    /// target gets `0x26` only if it is here. Removed with the session.
+    pub ipv6_callback_optin: dashmap::DashSet<UserHash>,
     /// This host has a route to the IPv6 internet; checked at start and in
     /// the sweep. Without it the dial-back is off.
     pub ipv6_route: std::sync::atomic::AtomicBool,
@@ -1729,6 +1732,7 @@ impl ServerState {
             keyword_index: KeywordIndex::with_subtokens(cfg.limits.index_subtokens),
             client_ipv6: DashMap::new(),
             ipv6_probe: DashMap::new(),
+            ipv6_callback_optin: dashmap::DashSet::new(),
             ipv6_route: std::sync::atomic::AtomicBool::new(false),
             smart_sources: SmartSourcesCache::new(),
             offer_lane: Arc::new(tokio::sync::Semaphore::new(OFFER_JOBS)),

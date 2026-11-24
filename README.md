@@ -345,6 +345,7 @@ a watched file) or needs a **restart**.
 | `this_ip6` | The server's public IPv6, announced in `OP_SERVERIDENT` when `ipv6_publish_sources` is on. Empty = not announced | live |
 | `ipv6_publish_sources` | Publish IPv6 sources to clients that can parse them, and advertise the extension in `OP_IDCHANGE` and UDP pings. Independent of `ipv6_enabled`. Default off | live |
 | `ipv6_probe` | Dial a client's IPv6 back before publishing it (issue #43; see *IPv6*). In force only with `ipv6_publish_sources` and an IPv6 route on this host; announced with `0x400000` in `OP_IDCHANGE`. Off, or without a route: addresses are published on trust. Default on | live |
+| `ipv6_callback` | IPv6 server callback (issue #62; see *IPv6*): a LowID requester whose IPv6 passed the dial-back has a LowID target dial it over TCP. Announced by `ST_IPV6_CALLBACK` only to clients that announced IPv6. In force only with `ipv6_publish_sources` and an active `ipv6_probe`; otherwise every request gets `OP_CALLBACK_FAIL`. Default on | live |
 
 > **UDP ports are derived from `tcp_port`, not configured.** The eD2k protocol
 > fixes the whole UDP block relative to the TCP port, and seed servers compute a
@@ -1342,6 +1343,11 @@ Every element is ignored by a client that does not know it.
 | client → server | `OP_IPV6_UPDATE` | `0x63`, 16 raw bytes | the client's new IPv6, or zeros to withdraw it; only to a server that set `0x8000` |
 | server → client | `OP_SERVERIDENT` tag `ST_IPV6` | `0xAE`, 16 raw bytes | the server's IPv6 (`this_ip6`) |
 | server → client | `OP_SERVERIDENT` tag `ST_IPV6_STATUS` | `0xAB`, u8 | `0x01` address held, `0x02` reachable (published), `0x04` dialled back: `0x02` is then the result |
+| server → client | `OP_SERVERIDENT` tag `ST_IPV6_CALLBACK` | `0xAA`, u8 | bit 0: the server takes `0x64` / `0x65` and sends `0x26` (issue #62); only to a client that announced IPv6 |
+| client → server | `OP_IPV6_CALLBACK_OPTIN` | `0x65`, empty or u8 | the target can take `0x26` (bit 0; clear = withdraw); only to a server that sent `ST_IPV6_CALLBACK` |
+| client → server | `OP_IPV6_CALLBACK_REQUEST` | `0x64`, `<target LowID 4>` | a LowID requester asks for the target to dial its IPv6; only to a server that sent `ST_IPV6_CALLBACK` |
+| server → target | `OP_IPV6_CALLBACKREQUESTED` | `0x26`, `<ipv6 16><port 2>` [`<crypt options 1><user hash 16>`] | dial this IPv6 over plain TCP; the optional part as in `0x35` |
+| server → requester | `OP_CALLBACK_FAIL` | `0x36` | the request was not forwarded: target gone or not opted in, requester's IPv6 not dialled back, dial-back off; try `0x60` at once |
 | server → client | source record in `OP_FOUNDSOURCES` / UDP answer | id `0xFFFFFFFF`, port, then 16 bytes | an IPv6 source |
 
 The client announces the extension with the `CT_MOD_IP_V6` tag alone. An

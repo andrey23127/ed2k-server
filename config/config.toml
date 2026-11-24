@@ -138,6 +138,11 @@ ipv6_publish_sources = true
 # Dial a client's IPv6 back (login port, identity probe with its user hash)
 # before publishing it. Only in force when this host has an IPv6 route.
 # ipv6_probe = true
+# IPv6 server callback (issue #62): a LowID requester whose IPv6 passed the
+# dial-back can have a LowID target dial it over TCP. Announced in
+# OP_SERVERIDENT only to clients that announced IPv6; in force only with
+# ipv6_publish_sources and an active ipv6_probe.
+# ipv6_callback = true
 
 [limits]
 max_clients = 5000

@@ -210,6 +210,9 @@ pub fn sweep(state: &Arc<ServerState>) {
     state
         .ipv6_probe
         .retain(|h, _| state.clients.contains_key(h));
+    state
+        .ipv6_callback_optin
+        .retain(|h| state.clients.contains_key(h));
     if !active(state) {
         return;
     }

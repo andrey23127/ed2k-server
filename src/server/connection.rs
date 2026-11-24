@@ -7,7 +7,9 @@
 
 use crate::config::Config;
 use crate::proto::{opcodes::*, CryptStream, Ed2kCodec, Frame};
-use crate::server::callback::handle_callback_request;
+use crate::server::callback::{
+    apply_ipv6_callback_optin, handle_callback_request, handle_ipv6_callback_request,
+};
 use crate::server::get_sources::{handle_get_sources, GetSourcesRequest};
 use crate::server::login::{handle_login, LoginRequest};
 /// OFFERFILES batches of up to this many records are handled on the runtime.
@@ -715,6 +717,8 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
         // references it.
         state.client_ipv6.remove(&c.user_hash);
         state.ipv6_probe.remove(&c.user_hash);
+        // And its opt-in to the IPv6 callback (issue #62).
+        state.ipv6_callback_optin.remove(&c.user_hash);
         // Its keepalive port goes too: a reconnect from another address
         // must not be handed out with the old mapping (issue #37).
         state.natt_udp_ports.remove(&c.user_hash);
@@ -995,6 +999,9 @@ async fn dispatch(
                     state.ipv6_probe.remove(&new_client.user_hash);
                 }
             }
+            // A new session opts in to the IPv6 callback afresh (issue #62):
+            // it must be told the server offers it, and say so.
+            state.ipv6_callback_optin.remove(&new_client.user_hash);
             // A new session proves its 0x9F handling afresh (issue #39).
             state.natt_keepalive_seen.remove(&new_client.user_hash);
             state.natt_udp_ip.remove(&new_client.user_hash);
@@ -1401,6 +1408,40 @@ async fn dispatch(
                 }
             }
             debug!(ip = %peer.ip(), ?outcome, "IPv6 update");
+        }
+
+        OP_IPV6_CALLBACK_REQUEST => {
+            // Issue #62: a LowID requester asks for a target to dial its IPv6.
+            let Some(c) = client.as_ref() else {
+                return Err(anyhow::anyhow!("IPV6_CALLBACK_REQUEST before login"));
+            };
+            // payload: target_id(4)
+            if frame.payload.len() >= 4 {
+                let target_id = u32::from_le_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+                // The same per-session allowance as the classic callback, and
+                // the same answer over it: the failure reply, so the requester
+                // goes on to the hole punch without waiting.
+                if !sess.relay.allow() {
+                    state.admission.note_relay_rejected();
+                    framed.send(Frame::new(OP_CALLBACK_FAIL, vec![])).await?;
+                    return Ok(());
+                }
+                handle_ipv6_callback_request(state, c, target_id, framed).await?;
+            }
+        }
+
+        OP_IPV6_CALLBACK_OPTIN => {
+            // Issue #62: the target says it can take OP_IPV6_CALLBACKREQUESTED.
+            let Some(c) = client.as_ref() else {
+                return Err(anyhow::anyhow!("IPV6_CALLBACK_OPTIN before login"));
+            };
+            let outcome = apply_ipv6_callback_optin(state, c, &frame.payload);
+            debug!(ip = %peer.ip(), ?outcome, "IPv6 callback opt-in");
         }
 
         OP_LOWID_HOLEPUNCH_REQUEST => {
