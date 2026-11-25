@@ -2,7 +2,7 @@
 
 Earlier releases are described in their release commit messages.
 
-## Unreleased
+## 0.9.90
 
 ### IPv6 callback: a LowID requester called back over IPv6 (issue #62)
 
@@ -21,18 +21,23 @@ that nothing new goes to a client that has not announced the extension.
 - The requester asks with `OP_IPV6_CALLBACK_REQUEST` (`0x64`,
   `<target LowID 4>`). `0x1C` from a LowID stays ignored.
 - Whenever the server does not forward (target gone or not opted in,
-  requester HighID, requester's IPv6 not dialled back, dial-back off, relay
-  allowance used up) it answers `OP_CALLBACK_FAIL`, so the requester can
-  try `0x60` at once. Only an IPv6 that passed the dial-back
+  requester HighID, requester's IPv6 not dialled back, dial-back off,
+  target unreachable, relay allowance used up) it answers
+  `OP_CALLBACK_FAIL` (`0x36`) with `<target LowID 4><reason 1>` (1–8,
+  matching each `ipv6_callback_refused_*` counter; classic `0x1C` stays
+  empty), so a requester with several `0x64` in flight knows which target
+  failed and can try `0x60` at once. Only an IPv6 that passed the dial-back
   (`ST_IPV6_STATUS` `0x07`) is ever handed to a target. Counters:
   `ipv6_callback_forwarded`, `ipv6_callback_refused_*`.
+- `OP_FOUNDSOURCES` / `OP_FOUNDSOURCES_OBFU` also include opted-in LowID
+  sources for a LowID requester whose IPv6 passed the dial-back, even when
+  neither side has IPv4 NAT-T; withdrawing IPv6 via `OP_IPV6_UPDATE`
+  clears the session's callback opt-in.
 - New key `network.ipv6_callback` (on, live).
 
 The opcode and tag values (`0x64`, `0x65`, `0xAA`) are this server's
 proposal and are to be agreed with eNode-go (ModderMule/eNode-go#2); `0x26`
 is the one eNode-go already uses.
-
-## 0.9.90
 
 ### Gossip: a server that is also a client can register
 

@@ -267,6 +267,11 @@ pub fn handle_get_sources(
     };
     // This requester's own reach, for the per-requester (IPv6) path.
     let requester_reaches_lowid = reaches_lowid(requester);
+    let requester_ipv6_callback = v6_capable
+        && crate::server::login::ipv6_callback_offered(state, requester)
+        && requester.ipv6.is_some_and(|a| {
+            crate::server::ipv6_probe::verdict(state, &requester.user_hash, a) == Some(true)
+        });
 
     debug!(
         file_hash = hex::encode(req.file_hash),
@@ -343,14 +348,22 @@ pub fn handle_get_sources(
             None
         };
 
-        let handle = state.clients.get(&s.user_hash).map(|h| (h.is_high_id, lowid_natt(&h)));
-        let natt_low = matches!(handle, Some((false, true)));
+        let handle = state
+            .clients
+            .get(&s.user_hash)
+            .map(|h| (h.is_high_id, lowid_natt(&h), h.ipv6_capable));
+        let natt_low = matches!(handle, Some((false, true, _)));
+        let ipv6_cb_low = requester_ipv6_callback
+            && matches!(handle, Some((false, _, true)))
+            && state.ipv6_callback_optin.contains(&s.user_hash);
         // The IPv6 path is built for one requester: a LowID source it can
-        // reach neither by IPv6 nor by NAT traversal is left out here.
+        // reach neither by IPv6, nor by NAT traversal, nor by IPv6 callback
+        // is left out here.
         if v6_capable
             && v6.is_none()
-            && matches!(handle, Some((false, _)))
+            && matches!(handle, Some((false, _, _)))
             && !(requester_reaches_lowid && natt_low)
+            && !ipv6_cb_low
         {
             continue;
         }
@@ -908,5 +921,78 @@ mod tests {
         let got = ids(&ask([0xA2; 16], 0x0A0B_0C0D, true, 0x119));
         assert_eq!(got.len(), MAX_SOURCES_PER_REPLY);
         assert_eq!(got[0], u32::from_le_bytes([198, 51, 100, 9]));
+    }
+
+    /// Issue #62: a LowID requester with a verified IPv6 and IPv6 callback
+    /// offered receives opted-in LowID sources (even with no IPv4 NAT-T and no
+    /// publishable IPv6) so it can send `0x64`; non-opted-in ones are still
+    /// omitted, and an unverified requester does not get them.
+    #[test]
+    fn ipv6_callback_requester_receives_opted_in_lowid_sources() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let state = ServerState::for_test();
+        let mut cfg = (**state.live_cfg.load()).clone();
+        cfg.network.ipv6_publish_sources = true;
+        cfg.network.ipv6_probe = true;
+        cfg.network.ipv6_callback = true;
+        state.live_cfg.store(std::sync::Arc::new(cfg));
+        state
+            .ipv6_route
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let file_hash = [0x62u8; 16];
+        let opted_src = [0xB1u8; 16];
+        let plain_src = [0xB2u8; 16];
+        for (uh, id, port) in [(opted_src, 101u32, 4101u16), (plain_src, 102, 4102)] {
+            state.add_file_with_source(
+                file_hash,
+                1000,
+                "f".into(),
+                (uh, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), port, true),
+            );
+            state.register_test_client(uh, id, false, 0);
+        }
+        state.clients.get_mut(&opted_src).unwrap().ipv6_capable = true;
+        state.clients.get_mut(&plain_src).unwrap().ipv6_capable = true;
+        state.ipv6_callback_optin.insert(opted_src);
+
+        let req_uh = [0xC1u8; 16];
+        let req_v6: Ipv6Addr = "2001:db8::62".parse().unwrap();
+        state.register_test_client(req_uh, 500, false, 0);
+        {
+            let mut c = state.clients.get_mut(&req_uh).unwrap();
+            c.ipv6_capable = true;
+            c.ipv6 = Some(req_v6);
+        }
+        let ask = || {
+            let r = state.clients.get(&req_uh).unwrap().clone();
+            handle_get_sources(
+                &state,
+                &r,
+                GetSourcesRequest {
+                    file_hash,
+                    size: None,
+                    obfu: false,
+                },
+            )
+        };
+
+        // Before dial-back passes, neither LowID source is reachable.
+        assert_eq!(ask().payload[16], 0);
+
+        // Once dial-back passes, the opted-in source is returned by LowID.
+        state.ipv6_probe.insert(
+            req_uh,
+            crate::server::ipv6_probe::Probe {
+                addr: req_v6,
+                verdict: Some(true),
+                at: std::time::Instant::now(),
+                dials: 1,
+            },
+        );
+        let p = ask().payload;
+        assert_eq!(p[16], 1);
+        assert_eq!(u32::from_le_bytes([p[17], p[18], p[19], p[20]]), 101);
+        assert_eq!(u16::from_le_bytes([p[21], p[22]]), 4101);
     }
 }

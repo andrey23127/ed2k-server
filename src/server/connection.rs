@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::proto::{opcodes::*, CryptStream, Ed2kCodec, Frame};
 use crate::server::callback::{
     apply_ipv6_callback_optin, handle_callback_request, handle_ipv6_callback_request,
+    send_ipv6_callback_refusal, Ipv6CallbackRefusal,
 };
 use crate::server::get_sources::{handle_get_sources, GetSourcesRequest};
 use crate::server::login::{handle_login, LoginRequest};
@@ -1397,6 +1398,9 @@ async fn dispatch(
                         state.client_ipv6.remove(&c.user_hash);
                         // Not a remove: the dial count lasts the session (#53).
                         crate::server::ipv6_probe::withdraw(state, c.user_hash);
+                        if matches!(outcome, Withdrawn) {
+                            state.ipv6_callback_optin.remove(&c.user_hash);
+                        }
                     }
                 }
                 if let Some(mut h) = state.clients.get_mut(&c.user_hash) {
@@ -1428,7 +1432,14 @@ async fn dispatch(
                 // goes on to the hole punch without waiting.
                 if !sess.relay.allow() {
                     state.admission.note_relay_rejected();
-                    framed.send(Frame::new(OP_CALLBACK_FAIL, vec![])).await?;
+                    send_ipv6_callback_refusal(
+                        state,
+                        c,
+                        target_id,
+                        Ipv6CallbackRefusal::RateLimited,
+                        framed,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 handle_ipv6_callback_request(state, c, target_id, framed).await?;

@@ -1151,3 +1151,177 @@ async fn a_quoted_phrase_finds_its_files() {
     // Without quotes: every file with both words.
     assert_eq!(run("quiet river").len(), 4);
 }
+
+/// Issue #62: `OP_CALLBACK_FAIL` in reply to `OP_IPV6_CALLBACK_REQUEST` (`0x64`)
+/// carries `<target LowID 4><reason 1>` (including `RateLimited = 8` when the
+/// per-session relay allowance is exhausted), and withdrawing IPv6 via
+/// `OP_IPV6_UPDATE` clears the session's callback opt-in.
+#[tokio::test]
+async fn ipv6_callback_fail_carries_target_and_reason() {
+    use ed2k_server::proto::tags::write_tag_list;
+    use ed2k_server::proto::{Tag, TagValue};
+    use ed2k_server::server::callback::Ipv6CallbackRefusal;
+    use std::net::Ipv6Addr;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = test_config(port);
+    cfg.network.ipv6_publish_sources = true;
+    cfg.network.ipv6_probe = true;
+    cfg.network.ipv6_callback = true;
+    cfg.network.login_timeout_ms = 50;
+    cfg.admission.session_relay_burst = 1;
+    cfg.admission.session_relay_per_second = 1;
+    let cfg = Arc::new(cfg);
+    let state = Arc::new(ServerState::new(Arc::new(ContentFilter::new()), Arc::clone(&cfg)));
+    state
+        .ipv6_route
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let cfg_t = Arc::clone(&cfg);
+    let state_t = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            let cfg = Arc::clone(&cfg_t);
+            let state = Arc::clone(&state_t);
+            tokio::spawn(async move {
+                let _ = handle_connection(cfg, state, CryptStream::plain(stream), peer).await;
+            });
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let build_v6_login = |user_hash: [u8; 16], listen_port: u16, nick: &str, v6: Ipv6Addr| {
+        let mut p = BytesMut::new();
+        p.put_slice(&user_hash);
+        p.put_u32_le(0);
+        p.put_u16_le(listen_port);
+        let tags = vec![
+            Tag::byte(CT_NAME, TagValue::String(nick.to_string())),
+            Tag::byte(
+                CT_SERVER_FLAGS,
+                TagValue::U32(CAPABLE_NEWTAGS | CAPABLE_UNICODE | CAPABLE_LARGEFILES | CAPABLE_ZLIB),
+            ),
+            Tag::byte(0xAE, TagValue::Hash16(v6.octets())),
+        ];
+        write_tag_list(&mut p, &tags);
+        p.to_vec()
+    };
+
+    let req_hash = [0xD1u8; 16];
+    let req_v6: Ipv6Addr = "2001:db8::d1".parse().unwrap();
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut framed = Framed::new(stream, Ed2kCodec::new(1_000_000));
+    framed
+        .send(Frame::new(
+            OP_LOGINREQUEST,
+            build_v6_login(req_hash, 4011, "req", req_v6),
+        ))
+        .await
+        .unwrap();
+    // Wait for the login IPv6 dial-back to finish and drain the resulting
+    // OP_SERVERIDENT (plus welcome frames) so it cannot race the test below.
+    for _ in 0..100 {
+        if state
+            .ipv6_probe
+            .get(&req_hash)
+            .is_some_and(|p| p.verdict.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(100), framed.next()).await
+    {}
+
+    // Mark requester's IPv6 dial-back as verified and register a non-opted-in target.
+    state.ipv6_probe.insert(
+        req_hash,
+        ed2k_server::server::ipv6_probe::Probe {
+            addr: req_v6,
+            verdict: Some(true),
+            at: std::time::Instant::now(),
+            dials: 1,
+        },
+    );
+    let tgt_hash = [0xD2u8; 16];
+    state.register_synthetic_client(
+        tgt_hash,
+        777,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+        "tgt".into(),
+        "??".into(),
+        "test".into(),
+        0,
+    );
+    state.clients.get_mut(&tgt_hash).unwrap().ipv6_capable = true;
+
+    // 1. Target not opted in -> 0x36 with <target_id 4 LE><TargetNotOptedIn = 6>.
+    framed
+        .send(Frame::new(OP_IPV6_CALLBACK_REQUEST, 777u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), framed.next())
+        .await
+        .expect("timeout waiting for OP_CALLBACK_FAIL")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.opcode, OP_CALLBACK_FAIL);
+    assert_eq!(
+        reply.payload,
+        [777u32.to_le_bytes().as_slice(), &[Ipv6CallbackRefusal::TargetNotOptedIn.code()]].concat()
+    );
+
+    // 2. Second request immediately exceeds session_relay_burst = 1 -> RateLimited = 8.
+    framed
+        .send(Frame::new(OP_IPV6_CALLBACK_REQUEST, 888u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    let reply2 = tokio::time::timeout(std::time::Duration::from_secs(2), framed.next())
+        .await
+        .expect("timeout waiting for rate-limited OP_CALLBACK_FAIL")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply2.opcode, OP_CALLBACK_FAIL);
+    assert_eq!(
+        reply2.payload,
+        [888u32.to_le_bytes().as_slice(), &[Ipv6CallbackRefusal::RateLimited.code()]].concat()
+    );
+    assert_eq!(
+        state
+            .block_stats
+            .get("ipv6_callback_refused_rate_limited")
+            .map(|v| *v),
+        Some(1)
+    );
+
+    // 3. Opt in, then withdraw IPv6 via OP_IPV6_UPDATE -> opt-in is cleared.
+    framed
+        .send(Frame::new(OP_IPV6_CALLBACK_OPTIN, vec![0x01]))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if state.ipv6_callback_optin.contains(&req_hash) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(state.ipv6_callback_optin.contains(&req_hash));
+
+    framed
+        .send(Frame::new(OP_IPV6_UPDATE, vec![0u8; 16]))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if !state.ipv6_callback_optin.contains(&req_hash) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!state.ipv6_callback_optin.contains(&req_hash));
+}
