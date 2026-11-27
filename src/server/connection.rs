@@ -8,8 +8,8 @@
 use crate::config::Config;
 use crate::proto::{opcodes::*, CryptStream, Ed2kCodec, Frame};
 use crate::server::callback::{
-    apply_ipv6_callback_optin, handle_callback_request, handle_ipv6_callback_request,
-    send_ipv6_callback_refusal, Ipv6CallbackRefusal,
+    apply_ipv6_callback_optin, build_callback_fail, handle_callback_request,
+    handle_ipv6_callback_request, send_ipv6_callback_refusal, Ipv6CallbackRefusal,
 };
 use crate::server::get_sources::{handle_get_sources, GetSourcesRequest};
 use crate::server::login::{handle_login, LoginRequest};
@@ -1361,7 +1361,12 @@ async fn dispatch(
                 // allowance the requester gets the protocol's own failure reply.
                 if !sess.relay.allow() {
                     state.admission.note_relay_rejected();
-                    framed.send(Frame::new(OP_CALLBACK_FAIL, vec![])).await?;
+                    framed
+                        .send(build_callback_fail(
+                            target_id,
+                            Ipv6CallbackRefusal::RateLimited,
+                        ))
+                        .await?;
                     return Ok(());
                 }
                 handle_callback_request(state, c, target_id, framed).await?;

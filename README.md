@@ -945,7 +945,8 @@ Two mechanisms are active:
   LowID client, it sends `OP_CALLBACKREQUEST(low_id)`. The server validates the
   requester is HighID, finds the LowID client by its assigned id, and forwards
   `OP_CALLBACKREQUESTED(requester_ip, requester_port)` so the LowID side connects
-  *out* to the reachable requester. On failure it returns `OP_CALLBACK_FAIL`.
+  *out* to the reachable requester. On failure it returns `OP_CALLBACK_FAIL`
+  (`<target LowID 4><reason 1>`, issue #63).
 
 - **LowID ↔ LowID hole-punch coordination.** Two LowID clients normally cannot
   connect at all — neither is reachable, so the stock callback doesn't help. Some
@@ -1347,7 +1348,7 @@ Every element is ignored by a client that does not know it.
 | client → server | `OP_IPV6_CALLBACK_OPTIN` | `0x65`, empty or u8 | the target can take `0x26` (bit 0; clear = withdraw); only to a server that sent `ST_IPV6_CALLBACK` |
 | client → server | `OP_IPV6_CALLBACK_REQUEST` | `0x64`, `<target LowID 4>` | a LowID requester asks for the target to dial its IPv6; only to a server that sent `ST_IPV6_CALLBACK` |
 | server → target | `OP_IPV6_CALLBACKREQUESTED` | `0x26`, `<ipv6 16><port 2>` [`<crypt options 1><user hash 16>`] | dial this IPv6 over plain TCP; the optional part as in `0x35` |
-| server → requester | `OP_CALLBACK_FAIL` | `0x36`, `<target LowID 4><reason 1>` | in reply to `0x64` (classic `0x1C` stays empty): `1` not offered, `2` requester HighID, `3` requester IPv6 not verified, `4` self target, `5` target gone, `6` target not opted in, `7` target unreachable, `8` relay allowance used up; try `0x60` at once |
+| server → requester | `OP_CALLBACK_FAIL` | `0x36`, `<target LowID 4><reason 1>` | in reply to `0x64` and `0x1C` (issues #62, #63): `1` not offered, `2` requester HighID, `3` requester IPv6 not verified, `4` self target, `5` target gone, `6` target not opted in, `7` target unreachable, `8` relay allowance used up; try `0x60` at once |
 | server → client | source record in `OP_FOUNDSOURCES` / UDP answer | id `0xFFFFFFFF`, port, then 16 bytes | an IPv6 source |
 
 The client announces the extension with the `CT_MOD_IP_V6` tag alone. An

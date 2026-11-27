@@ -4,6 +4,15 @@ Earlier releases are described in their release commit messages.
 
 ## 0.9.90
 
+### OP_CALLBACK_FAIL: name the target in classic callback refusals too (issue #63)
+
+`OP_CALLBACK_FAIL` (`0x36`) in reply to classic `OP_CALLBACKREQUEST` (`0x1C`)
+now carries the same `<target LowID 4><reason 1>` payload as `0x64` (`5`
+target gone, `7` target unreachable, `8` relay allowance used up), so a
+requester with several callbacks in flight can match refusals to their target
+at once without waiting for each timeout. Old clients ignore the payload and
+MLDonkey already reads the 4-byte ID there.
+
 ### IPv6 callback: a LowID requester called back over IPv6 (issue #62)
 
 The IPv6 twin of the classic server callback, for the one pair that had
@@ -24,9 +33,9 @@ that nothing new goes to a client that has not announced the extension.
   requester HighID, requester's IPv6 not dialled back, dial-back off,
   target unreachable, relay allowance used up) it answers
   `OP_CALLBACK_FAIL` (`0x36`) with `<target LowID 4><reason 1>` (1–8,
-  matching each `ipv6_callback_refused_*` counter; classic `0x1C` stays
-  empty), so a requester with several `0x64` in flight knows which target
-  failed and can try `0x60` at once. Only an IPv6 that passed the dial-back
+  matching each `ipv6_callback_refused_*` counter), so a requester with
+  several `0x64` in flight knows which target failed and can try `0x60` at
+  once. Only an IPv6 that passed the dial-back
   (`ST_IPV6_STATUS` `0x07`) is ever handed to a target. Counters:
   `ipv6_callback_forwarded`, `ipv6_callback_refused_*`.
 - `OP_FOUNDSOURCES` / `OP_FOUNDSOURCES_OBFU` also include opted-in LowID

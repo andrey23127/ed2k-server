@@ -72,10 +72,11 @@ pub const OP_SERVERLIST: u8 = 0x32;
 pub const OP_SEARCHRESULT: u8 = 0x33;
 pub const OP_SERVERSTATUS: u8 = 0x34;
 pub const OP_CALLBACKREQUESTED: u8 = 0x35;
-/// Server→requester: callback failed. Classic `0x1C` sends an empty payload;
-/// replies to `OP_IPV6_CALLBACK_REQUEST` (`0x64`) carry
+/// Server→requester: callback failed. Replies to both `OP_CALLBACKREQUEST`
+/// (`0x1C`, issue #63) and `OP_IPV6_CALLBACK_REQUEST` (`0x64`, issue #62) carry
 /// `<target_id 4 LE><reason 1>` (codes in `server::callback::Ipv6CallbackRefusal`),
-/// matching `OP_LOWID_HOLEPUNCH_FAIL`.
+/// matching `OP_LOWID_HOLEPUNCH_FAIL`. Old clients ignore the payload and
+/// MLDonkey already reads the 4-byte ID.
 pub const OP_CALLBACK_FAIL: u8 = 0x36;
 /// Server→target (issue #62): dial this IPv6 over plain TCP, as `0x35` says to
 /// dial an IPv4. Payload `<ipv6 16><port 2>` and, when both sides obfuscate,

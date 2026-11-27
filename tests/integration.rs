@@ -1325,3 +1325,81 @@ async fn ipv6_callback_fail_carries_target_and_reason() {
     }
     assert!(!state.ipv6_callback_optin.contains(&req_hash));
 }
+
+/// Issue #63: `OP_CALLBACK_FAIL` in reply to classic `OP_CALLBACKREQUEST`
+/// (`0x1C`) also carries `<target LowID 4><reason 1>` (here `RateLimited = 8`
+/// when the per-session relay allowance is exhausted), without bumping IPv6
+/// callback refusal counters.
+#[tokio::test]
+async fn classic_callback_rate_limit_fail_carries_target_and_reason() {
+    use ed2k_server::server::callback::Ipv6CallbackRefusal;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = test_config(port);
+    cfg.admission.session_relay_burst = 1;
+    cfg.admission.session_relay_per_second = 1;
+    let cfg = Arc::new(cfg);
+    let state = Arc::new(ServerState::new(Arc::new(ContentFilter::new()), Arc::clone(&cfg)));
+
+    let cfg_t = Arc::clone(&cfg);
+    let state_t = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            let cfg = Arc::clone(&cfg_t);
+            let state = Arc::clone(&state_t);
+            tokio::spawn(async move {
+                let _ = handle_connection(cfg, state, CryptStream::plain(stream), peer).await;
+            });
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut framed = Framed::new(stream, Ed2kCodec::new(1_000_000));
+    framed
+        .send(Frame::new(
+            OP_LOGINREQUEST,
+            build_login([0xE1; 16], 4021, "classic-cb"),
+        ))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), framed.next()).await
+    {}
+
+    // First 0x1C uses the single burst token; second immediately hits RateLimited (8).
+    framed
+        .send(Frame::new(OP_CALLBACKREQUEST, 0x0000_0444u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    framed
+        .send(Frame::new(OP_CALLBACKREQUEST, 0x0000_0555u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), framed.next())
+        .await
+        .expect("timeout waiting for OP_CALLBACK_FAIL")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.opcode, OP_CALLBACK_FAIL);
+    assert_eq!(
+        reply.payload,
+        [
+            0x0000_0555u32.to_le_bytes().as_slice(),
+            &[Ipv6CallbackRefusal::RateLimited.code()],
+        ]
+        .concat()
+    );
+    assert_eq!(
+        state
+            .block_stats
+            .get("ipv6_callback_refused_rate_limited")
+            .map(|v| *v),
+        None
+    );
+}

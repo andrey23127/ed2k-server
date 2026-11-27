@@ -7,7 +7,8 @@
 //!   3. Sends OP_CALLBACKREQUESTED(requester_ip, requester_port) to the LowID,
 //!      plus the requester's crypt options and user hash when both sides
 //!      support obfuscation (issue #32).
-//!   4. On failure sends OP_CALLBACK_FAIL to the requester.
+//!   4. On failure sends OP_CALLBACK_FAIL (`0x36`, `<target LowID 4><reason 1>`,
+//!      issue #63) to the requester.
 //!
 //! The LowID client then opens a direct outbound TCP connection to the HighID.
 //!
@@ -21,9 +22,8 @@
 //! `OP_IPV6_CALLBACKREQUESTED` (0x26, `<ipv6 16><port 2>` plus crypt options and
 //! user hash, as 0x35). Whenever the server does not forward, the requester
 //! gets `OP_CALLBACK_FAIL` (`0x36`, `<target LowID 4><reason 1>`) at once and
-//! can try the hole punch (0x60) without waiting for a timeout (classic `0x1C`
-//! keeps an empty `0x36`). `0x1C` from a LowID stays ignored: right for old
-//! clients, and no client sends it.
+//! can try the hole punch (0x60) without waiting for a timeout. `0x1C` from a
+//! LowID stays ignored: right for old clients, and no client sends it.
 
 use crate::proto::{opcodes::*, CryptStream, Ed2kCodec, Frame};
 use crate::state::{ClientHandle, ServerState};
@@ -67,7 +67,12 @@ pub async fn handle_callback_request(
             target_id,
             "CALLBACKREQUEST: target not connected"
         );
-        framed.send(Frame::new(OP_CALLBACK_FAIL, vec![])).await?;
+        framed
+            .send(build_callback_fail(
+                target_id,
+                Ipv6CallbackRefusal::TargetGone,
+            ))
+            .await?;
         return Ok(());
     };
 
@@ -85,6 +90,21 @@ pub async fn handle_callback_request(
         .admission
         .push
         .note(crate::admission::PushKind::Callback, outcome);
+    if outcome != crate::admission::PushOutcome::Queued {
+        debug!(
+            requester = %requester.ip,
+            target_id,
+            ?outcome,
+            "CALLBACKREQUEST: target unreachable"
+        );
+        framed
+            .send(build_callback_fail(
+                target_id,
+                Ipv6CallbackRefusal::TargetUnreachable,
+            ))
+            .await?;
+        return Ok(());
+    }
 
     debug!(
         requester_ip = %requester.ip,
@@ -148,11 +168,13 @@ fn build_callbackrequested(ip: IpAddr, port: u16, crypt: Option<(u8, [u8; 16])>)
     Frame::new(OP_CALLBACKREQUESTED, payload.to_vec())
 }
 
-/// Why an IPv6 callback request was not forwarded (issue #62). Every one of
-/// them is answered with `OP_CALLBACK_FAIL` carrying `<target LowID 4><reason 1>`.
+/// Why a callback request was not forwarded (issues #62, #63). Answered with
+/// `OP_CALLBACK_FAIL` carrying `<target LowID 4><reason 1>` (`0x64` uses
+/// `1..=8`; classic `0x1C` uses `TargetGone = 5`, `TargetUnreachable = 7`, and
+/// `RateLimited = 8`).
 ///
 /// The numeric `u8` discriminants are wire reason codes (stable once clients
-/// depend on them), matching the refusal counters.
+/// depend on them), matching the `ipv6_callback_refused_*` counters for `0x64`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6CallbackRefusal {
@@ -179,8 +201,8 @@ pub enum Ipv6CallbackRefusal {
 }
 
 impl Ipv6CallbackRefusal {
-    /// Wire reason byte sent in `OP_CALLBACK_FAIL` in reply to `0x64`
-    /// (stable once clients depend on it).
+    /// Wire reason byte sent in `OP_CALLBACK_FAIL` (`0x36`) in reply to
+    /// `0x1C` or `0x64` (stable once clients depend on it).
     pub const fn code(self) -> u8 {
         self as u8
     }
@@ -200,9 +222,10 @@ impl Ipv6CallbackRefusal {
     }
 }
 
-/// Build `OP_CALLBACK_FAIL` (`0x36`) in reply to `OP_IPV6_CALLBACK_REQUEST`
-/// (`0x64`): `<target LowID 4 LE><reason 1>`. Classic `0x1C` stays empty.
-pub fn build_ipv6_callback_fail(target_id: u32, refusal: Ipv6CallbackRefusal) -> Frame {
+/// Build `OP_CALLBACK_FAIL` (`0x36`) carrying `<target LowID 4 LE><reason 1>`,
+/// used in reply to both `OP_CALLBACKREQUEST` (`0x1C`, issue #63) and
+/// `OP_IPV6_CALLBACK_REQUEST` (`0x64`, issue #62).
+pub fn build_callback_fail(target_id: u32, refusal: Ipv6CallbackRefusal) -> Frame {
     let mut payload = BytesMut::with_capacity(5);
     payload.put_u32_le(target_id);
     payload.put_u8(refusal.code());
@@ -227,7 +250,7 @@ pub async fn send_ipv6_callback_refusal(
         "IPv6 callback refused"
     );
     framed
-        .send(build_ipv6_callback_fail(target_id, refusal))
+        .send(build_callback_fail(target_id, refusal))
         .await?;
     Ok(())
 }
@@ -706,7 +729,7 @@ mod tests {
             assert!(codes.insert(why.code()));
             assert!(counters.insert(why.counter()));
             assert!(why.counter().starts_with("ipv6_callback_refused_"));
-            let f = build_ipv6_callback_fail(0x0102_0304, why);
+            let f = build_callback_fail(0x0102_0304, why);
             assert_eq!(f.opcode, OP_CALLBACK_FAIL);
             assert_eq!(f.payload, vec![0x04, 0x03, 0x02, 0x01, expected]);
         }
@@ -727,20 +750,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn classic_callback_fail_stays_empty_while_ipv6_fail_carries_payload() {
+    async fn callback_fail_carries_target_and_reason_for_both_classic_and_ipv6() {
         use futures::StreamExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let s = std::sync::Arc::new(state_with_probe());
+        let s_srv = std::sync::Arc::clone(&s);
         let srv = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
             let mut framed = Framed::new(CryptStream::plain(sock), Ed2kCodec::new(65536));
-            let s = state_with_probe();
             let hi = client(0x0200, 9);
-            handle_callback_request(&s, &hi, 0x0000_9999, &mut framed)
+            // 1. Classic 0x1C for missing target -> TargetGone (5), no IPv6 counter.
+            handle_callback_request(&s_srv, &hi, 0x0000_9999, &mut framed)
                 .await
                 .unwrap();
-            let r = verified_requester(&s);
-            handle_ipv6_callback_request(&s, &r, 0x0000_7777, &mut framed)
+            // 2. Classic 0x1C for target with closed push channel -> TargetUnreachable (7), no IPv6 counter.
+            let mut unreachable_tgt = client(0x0200, 10);
+            unreachable_tgt.is_high_id = false;
+            unreachable_tgt.assigned_id = 0x0000_8888;
+            s_srv
+                .clients
+                .insert(unreachable_tgt.user_hash, unreachable_tgt.clone());
+            s_srv.index_client_id(unreachable_tgt.assigned_id, unreachable_tgt.user_hash);
+            handle_callback_request(&s_srv, &hi, 0x0000_8888, &mut framed)
+                .await
+                .unwrap();
+            // 3. IPv6 0x64 for missing target -> TargetGone (5), counted in IPv6 stats.
+            let r = verified_requester(&s_srv);
+            handle_ipv6_callback_request(&s_srv, &r, 0x0000_7777, &mut framed)
                 .await
                 .unwrap();
         });
@@ -748,13 +785,35 @@ mod tests {
         let mut framed = Framed::new(cli, Ed2kCodec::new(65536));
         let f1 = framed.next().await.unwrap().unwrap();
         assert_eq!(f1.opcode, OP_CALLBACK_FAIL);
-        assert!(f1.payload.is_empty(), "classic 0x1C fail stays empty");
+        assert_eq!(
+            f1.payload,
+            vec![0x99, 0x99, 0x00, 0x00, Ipv6CallbackRefusal::TargetGone.code()]
+        );
         let f2 = framed.next().await.unwrap().unwrap();
         assert_eq!(f2.opcode, OP_CALLBACK_FAIL);
         assert_eq!(
             f2.payload,
+            vec![0x88, 0x88, 0x00, 0x00, Ipv6CallbackRefusal::TargetUnreachable.code()]
+        );
+        let f3 = framed.next().await.unwrap().unwrap();
+        assert_eq!(f3.opcode, OP_CALLBACK_FAIL);
+        assert_eq!(
+            f3.payload,
             vec![0x77, 0x77, 0x00, 0x00, Ipv6CallbackRefusal::TargetGone.code()]
         );
         srv.await.unwrap();
+        // Only the 0x64 refusal bumped ipv6_callback_refused_target_gone; classic 0x1C did not.
+        assert_eq!(
+            s.block_stats
+                .get("ipv6_callback_refused_target_gone")
+                .map(|v| *v),
+            Some(1)
+        );
+        assert_eq!(
+            s.block_stats
+                .get("ipv6_callback_refused_target_unreachable")
+                .map(|v| *v),
+            None
+        );
     }
 }
