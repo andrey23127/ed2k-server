@@ -4,6 +4,26 @@ Earlier releases are described in their release commit messages.
 
 ## 0.9.90
 
+### Session replacement, NAT-T state, IPv6 dial-back, and handshake audit (issues #64–#66)
+
+- **Retired LowID lookup (issue #64):** `OP_LOGINREQUEST` replacement now
+  retracts the displaced session's old `assigned_id` immediately on install,
+  and `client_by_assigned_id` verifies that the live session still owns the
+  requested ID, so a retired LowID never resolves to its replacement.
+- **Duplicate login NAT-T reset (issue #65):** session replacement now clears
+  `natt_udp_ports`, `ext_timed_out`, `natt_keepalive_waiters`, and the cached
+  Lugdunum `0xA6` UDP delivery freshness (`lugdunum_natt::clear_endpoint`, also
+  cleared on `end_session`) after installing the new `ClientHandle`.
+- **IPv6 dial-back generation & dial count (issue #66):** `ipv6_probe::Probe`
+  now binds each attempt to `(addr, port, gen)`, so a delayed verdict from a
+  superseded session or different listen port cannot apply to the replacement;
+  skipping a dial because the global probe ceiling is full no longer consumes
+  one of the session's `MAX_DIALS`.
+- **Audit fixes:** rejected `0x9F` NAT-T keepalives no longer refresh
+  `last_activity_ms`, and the TCP obfuscation handshake (`make_stream`) now
+  reads exact DH and ack padding lengths across arbitrary TCP segment splits
+  and paddings up to 254 bytes.
+
 ### OP_CALLBACK_FAIL: name the target in classic callback refusals too (issue #63)
 
 `OP_CALLBACK_FAIL` (`0x36`) in reply to classic `OP_CALLBACKREQUEST` (`0x1C`)

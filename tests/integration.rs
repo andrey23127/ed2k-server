@@ -1244,9 +1244,11 @@ async fn ipv6_callback_fail_carries_target_and_reason() {
         req_hash,
         ed2k_server::server::ipv6_probe::Probe {
             addr: req_v6,
+            port: 4011,
             verdict: Some(true),
             at: std::time::Instant::now(),
             dials: 1,
+            gen: 1,
         },
     );
     let tgt_hash = [0xD2u8; 16];
@@ -1402,4 +1404,67 @@ async fn classic_callback_rate_limit_fail_carries_target_and_reason() {
             .map(|v| *v),
         None
     );
+}
+
+/// Issues #64 and #65: when a duplicate login replaces a live session over TCP,
+/// the retired LowID stops resolving immediately (even while the old socket is
+/// still open), stale `natt_udp_ports` and Lugdunum UDP delivery freshness are
+/// cleared, and closing the displaced socket leaves the replacement intact.
+#[tokio::test]
+async fn duplicate_login_resets_retired_lowid_and_stale_natt_udp_port() {
+    let (port, state) = spawn_test_server().await;
+    let uh = [0x64u8; 16];
+
+    // 1. First session logs in over TCP.
+    let s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut f1 = Framed::new(s1, Ed2kCodec::new(1_000_000));
+    f1.send(Frame::new(OP_LOGINREQUEST, build_login(uh, 4031, "first")))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), f1.next()).await
+    {}
+    let id1 = state.clients.get(&uh).unwrap().assigned_id;
+    assert!(state.client_by_assigned_id(id1).is_some());
+
+    // Populate stale NAT-T UDP port and Lugdunum UDP freshness for session 1.
+    state
+        .natt_udp_ports
+        .insert(uh, (40001, std::time::Instant::now()));
+    let _ = ed2k_server::server::lugdunum_natt::handle_request(
+        &state,
+        &[id1.to_le_bytes(), id1.to_le_bytes()].concat(),
+        "127.0.0.1:40001".parse().unwrap(),
+        Some((1, 1)),
+        port + 4,
+    );
+
+    // 2. Second login with the same user_hash arrives while socket 1 is open.
+    let s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut f2 = Framed::new(s2, Ed2kCodec::new(1_000_000));
+    f2.send(Frame::new(OP_LOGINREQUEST, build_login(uh, 4032, "second")))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), f2.next()).await
+    {}
+    let id2 = state.clients.get(&uh).unwrap().assigned_id;
+    assert_ne!(id1, id2);
+
+    // Immediately — before socket 1 closes — retired id1 must not resolve,
+    // stale natt_udp_ports is gone, and Lugdunum UDP delivery is invalidated.
+    assert!(state.client_by_assigned_id(id1).is_none());
+    assert!(state.client_id_index.get(&id1).is_none());
+    assert_eq!(state.client_by_assigned_id(id2).unwrap().assigned_id, id2);
+    assert!(state.natt_udp_ports.get(&uh).is_none());
+    assert_eq!(
+        state.lugdunum_natt_seen.get(&uh).map(|s| s.udp_fresh),
+        Some(false)
+    );
+
+    // 3. Closing socket 1 cleans up old task without breaking session 2.
+    drop(f1);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(state.client_by_assigned_id(id2).unwrap().assigned_id, id2);
+    assert!(state.client_by_assigned_id(id1).is_none());
 }

@@ -985,9 +985,11 @@ mod tests {
             req_uh,
             crate::server::ipv6_probe::Probe {
                 addr: req_v6,
+                port: 4662,
                 verdict: Some(true),
                 at: std::time::Instant::now(),
                 dials: 1,
+                gen: 1,
             },
         );
         let p = ask().payload;

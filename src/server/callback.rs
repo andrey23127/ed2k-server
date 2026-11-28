@@ -526,9 +526,11 @@ mod tests {
             r.user_hash,
             crate::server::ipv6_probe::Probe {
                 addr: a,
+                port: r.port,
                 verdict: Some(true),
                 at: std::time::Instant::now(),
                 dials: 1,
+                gen: 1,
             },
         );
         s.clients.insert(r.user_hash, r.clone());

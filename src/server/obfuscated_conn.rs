@@ -45,34 +45,29 @@ pub async fn make_stream(mut stream: TcpStream, support_crypt: bool) -> Result<C
         "obfuscated connection — DH handshake"
     );
 
-    // Full negotiate buffer: marker(1) + A(96) + pad_len(1) + padding(0-15)
-    // We need at least DH_REST_MIN more bytes after the marker.
-    let mut rest = vec![0u8; DH_REST_MIN + 16]; // extra for padding
-    let mut n = 0;
-    // Read at least the required minimum
-    while n < DH_REST_MIN {
-        let read = stream.read(&mut rest[n..]).await?;
-        if read == 0 {
-            return Err(anyhow!("connection closed during DH read"));
-        }
-        n += read;
+    // Full negotiate buffer: marker(1) + A(96) + pad_len(1) + padding(0..=255)
+    // Read the exact fixed 97-byte prefix, then the exact `pad_len` bytes, so
+    // delayed TCP padding segments or paddings > 16 bytes are never dropped
+    // or left unconsumed in the stream.
+    let mut rest = [0u8; DH_REST_MIN];
+    stream
+        .read_exact(&mut rest)
+        .await
+        .map_err(|_| anyhow!("connection closed during DH read"))?;
+    let pad_len = rest[DH_REST_MIN - 1] as usize;
+    let mut pad = vec![0u8; pad_len];
+    if pad_len > 0 {
+        stream
+            .read_exact(&mut pad)
+            .await
+            .map_err(|_| anyhow!("connection closed during DH padding read"))?;
     }
-    // Try to read padding bytes too (optional, client may not send them)
-    // Use try_read (non-blocking) to avoid waiting
-    if n < DH_REST_MIN + 16 {
-        // One more non-blocking attempt to get trailing padding if available
-        match stream.try_read(&mut rest[n..]) {
-            Ok(extra) => n += extra,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    rest.truncate(n);
 
-    // Build full negotiate buffer: [marker] + rest
-    let mut full_buf = Vec::with_capacity(1 + n);
+    // Build full negotiate buffer: [marker] + rest + pad
+    let mut full_buf = Vec::with_capacity(1 + DH_REST_MIN + pad_len);
     full_buf.push(marker);
     full_buf.extend_from_slice(&rest);
+    full_buf.extend_from_slice(&pad);
 
     let mut obf = TcpObfuscation::new(true);
 
@@ -82,18 +77,26 @@ pub async fn make_stream(mut stream: TcpStream, support_crypt: bool) -> Result<C
         .map_err(|e| anyhow!("obfuscation negotiate: {e}"))?;
     stream.write_all(&server_resp).await?;
 
-    // Phase 2: read and decrypt client handshake ack
-    let mut ack = vec![0u8; 256];
-    let m = stream.read(&mut ack).await?;
-    if m == 0 {
-        return Err(anyhow!("connection closed during handshake ack"));
+    // Phase 2: read exact 6-byte encrypted ack header, then exact `ack_pad_len`
+    // padding bytes; any pipelined eD2k frames stay in `stream` and are
+    // decrypted transparently by `CryptStream`.
+    let mut ack_hdr = [0u8; 6];
+    stream
+        .read_exact(&mut ack_hdr)
+        .await
+        .map_err(|_| anyhow!("connection closed during handshake ack"))?;
+    let ack_pad_len = obf
+        .parse_ack_header(&mut ack_hdr)
+        .map_err(|e| anyhow!("obfuscation handshake: {e}"))?;
+    let mut ack_pad = vec![0u8; ack_pad_len];
+    if ack_pad_len > 0 {
+        stream
+            .read_exact(&mut ack_pad)
+            .await
+            .map_err(|_| anyhow!("connection closed during handshake ack padding"))?;
     }
-    ack.truncate(m);
-
-    let leftover = obf
-        .handshake(&mut ack)
-        .map_err(|e| anyhow!("obfuscation handshake: {e}"))?
-        .to_vec();
+    obf.finish_ack_padding(&mut ack_pad)
+        .map_err(|e| anyhow!("obfuscation handshake: {e}"))?;
 
     let (recv_key, send_key) = obf
         .take_keys()
@@ -101,17 +104,7 @@ pub async fn make_stream(mut stream: TcpStream, support_crypt: bool) -> Result<C
 
     info!("DH handshake complete — RC4 stream active");
 
-    if leftover.is_empty() {
-        Ok(CryptStream::encrypted(stream, recv_key, send_key))
-    } else {
-        debug!(
-            leftover = leftover.len(),
-            "client pipelined frame after ack"
-        );
-        Ok(CryptStream::encrypted_with_prefix(
-            stream, recv_key, send_key, leftover,
-        ))
-    }
+    Ok(CryptStream::encrypted(stream, recv_key, send_key))
 }
 
 #[cfg(test)]
@@ -277,5 +270,60 @@ mod tests {
         // Whole frame, not just the marker: the pushed-back byte must land in
         // front of the socket data, not replace or duplicate any of it.
         assert_eq!(&got, b"\xE3\x05\x00\x00\x00\x38hi");
+    }
+
+    /// Audit: delayed Phase 1 padding and split Phase 2 ack with 254-byte
+    /// padding must complete cleanly without corrupting the following frame.
+    #[tokio::test]
+    async fn end_to_end_handshake_survives_split_large_padding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut stream = make_stream(sock, true).await.expect("make_stream");
+            read_n(&mut stream, 8).await
+        });
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let client_priv = vec![7u8; DH_PRIVATE_SIZE];
+        let client_pub = dh_pow_mod(&client_priv);
+        let mut opening = vec![0x7Au8];
+        opening.extend_from_slice(&client_pub);
+        opening.push(15u8);
+        sock.write_all(&opening).await.unwrap();
+        sock.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        sock.write_all(&[0xEEu8; 15]).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let mut resp = vec![0u8; 512];
+        let n = sock.read(&mut resp).await.unwrap();
+        assert!(n >= DH_PRIME_SIZE);
+        let shared = dh_shared(&resp[..DH_PRIME_SIZE], &client_priv);
+        let mut client_send = derive_rc4(&shared, MAGIC_VALUE_REQUESTER);
+
+        let mut ack = Vec::new();
+        ack.extend_from_slice(&MAGIC_SYNC.to_le_bytes());
+        ack.push(EM_OBFUSCATE);
+        ack.push(254u8);
+        ack.extend(std::iter::repeat(0xAAu8).take(254));
+        ack.extend_from_slice(b"\xE3\x05\x00\x00\x00\x38hi");
+        let enc = client_send.encrypt(&ack);
+
+        // Split ack across header, padding, and pipelined frame.
+        sock.write_all(&enc[..4]).await.unwrap();
+        sock.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        sock.write_all(&enc[4..120]).await.unwrap();
+        sock.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        sock.write_all(&enc[120..]).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("handshake must not hang")
+            .unwrap();
+        assert_eq!(&payload, b"\xE3\x05\x00\x00\x00\x38hi");
     }
 }

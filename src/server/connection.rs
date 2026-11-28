@@ -727,6 +727,9 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
         state.natt_token.remove(&c.user_hash);
         state.natt_proof_counter.remove(&c.user_hash);
         state.natt_udp_ip.remove(&c.user_hash);
+        state.ext_timed_out.remove(&c.user_hash);
+        state.natt_keepalive_waiters.remove(&c.user_hash);
+        crate::server::lugdunum_natt::clear_endpoint(state, &c.user_hash);
         // Retract the id→user mapping. Guarded inside by user hash.
         state.unindex_client_id(c.assigned_id, &c.user_hash);
         state.remove_sources_of(&c.user_hash);
@@ -737,7 +740,7 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
         // and nothing else. If it holds the same id (a HighID reconnect
         // from the same address), everything belongs to it.
         let live_id = state.clients.get(&c.user_hash).map(|e| e.assigned_id);
-        if live_id.is_some_and(|id| id != c.assigned_id) {
+        if live_id != Some(c.assigned_id) {
             state.unindex_client_id(c.assigned_id, &c.user_hash);
         }
     }
@@ -989,7 +992,12 @@ async fn dispatch(
             match (new_client.ipv6, probe_v6) {
                 (Some(a), Some(_)) => {
                     state.ipv6_probe.remove(&new_client.user_hash);
-                    let _ = crate::server::ipv6_probe::mark_pending(state, new_client.user_hash, a);
+                    let _ = crate::server::ipv6_probe::mark_pending(
+                        state,
+                        new_client.user_hash,
+                        a,
+                        new_client.port,
+                    );
                 }
                 (Some(a), None) => {
                     state.client_ipv6.insert(new_client.user_hash, a);
@@ -1000,15 +1008,32 @@ async fn dispatch(
                     state.ipv6_probe.remove(&new_client.user_hash);
                 }
             }
-            // A new session opts in to the IPv6 callback afresh (issue #62):
-            // it must be told the server offers it, and say so.
+            let prev = state
+                .clients
+                .insert(new_client.user_hash, new_client.clone());
+            // The replaced session (a NAT-dropped connection whose task has not
+            // noticed yet) gives its logged-in slot back now: one user, one
+            // slot, or routine reconnects would fill max_clients with dead
+            // sessions until their sockets time out. Also retract its retired
+            // assigned_id immediately so it stops resolving at once (#64).
+            if let Some(old) = &prev {
+                old.release_slot();
+                if old.assigned_id != new_client.assigned_id {
+                    state.unindex_client_id(old.assigned_id, &old.user_hash);
+                }
+            }
+            // Reset per-session state after installing `new_client` in `clients`
+            // so an in-flight packet for the displaced session cannot repopulate
+            // it before replacement, and before `build_welcome_batch_with` reads
+            // the fresh token (issues #39, #40, #62, #65).
             state.ipv6_callback_optin.remove(&new_client.user_hash);
-            // A new session proves its 0x9F handling afresh (issue #39).
+            state.natt_udp_ports.remove(&new_client.user_hash);
             state.natt_keepalive_seen.remove(&new_client.user_hash);
             state.natt_udp_ip.remove(&new_client.user_hash);
-            // And gets a fresh token for its 0x9F (issue #40), if it does
-            // NAT-T; proof counters start again with it.
             state.natt_proof_counter.remove(&new_client.user_hash);
+            state.ext_timed_out.remove(&new_client.user_hash);
+            state.natt_keepalive_waiters.remove(&new_client.user_hash);
+            crate::server::lugdunum_natt::clear_endpoint(state, &new_client.user_hash);
             // The token keys the proof's HMAC, so it comes from the OS
             // random source (issue #57). If that fails the session gets no
             // token: its 0x9F is then accepted from its own address only.
@@ -1022,16 +1047,6 @@ async fn dispatch(
                 None => {
                     state.natt_token.remove(&new_client.user_hash);
                 }
-            }
-            let prev = state
-                .clients
-                .insert(new_client.user_hash, new_client.clone());
-            // The replaced session (a NAT-dropped connection whose task has not
-            // noticed yet) gives its logged-in slot back now: one user, one
-            // slot, or routine reconnects would fill max_clients with dead
-            // sessions until their sockets time out.
-            if let Some(old) = &prev {
-                old.release_slot();
             }
             // Maintain cached lowid count so handle_servstat doesn't do an O(N)
             // iter on every UDP probe (was 2.58% of CPU in v0.9.36 profile).
@@ -1389,7 +1404,7 @@ async fn dispatch(
                 match (c.ipv6, probe) {
                     // A new address is dialled back like the login one (#43).
                     (Some(a), Some(_)) => {
-                        if !crate::server::ipv6_probe::mark_pending(state, c.user_hash, a) {
+                        if !crate::server::ipv6_probe::mark_pending(state, c.user_hash, a, c.port) {
                             // Same address, passed or still being dialled:
                             // no new dial. After a failure it is dialled
                             // again, within the session's dials (#60).
@@ -1712,6 +1727,20 @@ mod session_end_tests {
         );
         assert!(st.clients.get(&[7; 16]).unwrap().same_session(&new));
         assert_eq!(sources(&st), 2);
+    }
+
+    /// Issue #64: once a replacement login with a new LowID is installed, the
+    /// retired ID must stop resolving immediately — before `end_session(&old)`.
+    #[test]
+    fn retired_lowid_stops_resolving_as_soon_as_replacement_logs_in() {
+        let st = state();
+        let _old = login(&st, 100, [10, 0, 0, 1], false, 1);
+        let new = login(&st, 200, [10, 0, 0, 1], false, 2);
+        // Even while the old id is still in client_id_index (before old
+        // task cleanup runs), lookup verifies the live session owns the id.
+        assert!(st.client_by_assigned_id(100).is_none());
+        let resolved = st.client_by_assigned_id(200).expect("new id resolves");
+        assert!(resolved.same_session(&new));
     }
 
     #[test]

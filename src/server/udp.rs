@@ -1166,12 +1166,12 @@ impl UdpServer {
                             self.state
                                 .natt_keepalive_seen
                                 .insert(uh, sent_obfuscated || obf.is_some());
+                            // Count this UDP keepalive as client activity only
+                            // when it is accepted for this session: a forged,
+                            // wrong-IP, replayed or refused keepalive must not
+                            // keep an idle session's timer alive.
+                            h.touch_activity();
                         }
-                        // Count this UDP keepalive as client activity so the TCP
-                        // connection task's idle timer is reset. A NAT-T LowID
-                        // source is otherwise silent on TCP and would be wrongly
-                        // evicted after the idle timeout despite a live link.
-                        h.touch_activity();
                         accepted && !plain_refused
                     } else {
                         false
@@ -3395,6 +3395,38 @@ mod registration_tests {
         status.extend_from_slice(&[0; 8]);
         srv.confirm_server_registration(&status, cl_from).await;
         assert!(srv.state.server_list.read().await.contains(&std::net::SocketAddrV4::new(cl, 4662)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_natt_keepalive_does_not_bump_activity() {
+        let srv = tokio::task::spawn_blocking(server).await.unwrap();
+        let uh = [0x9Fu8; 16];
+        let _rx = srv.state.register_test_client_at(
+            uh,
+            101,
+            false,
+            4672,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(5, 6, 7, 8)),
+        );
+        srv.state
+            .clients
+            .get(&uh)
+            .unwrap()
+            .last_activity_ms
+            .store(123, std::sync::atomic::Ordering::Relaxed);
+        let wrong_peer: SocketAddr = "9.9.9.9:40000".parse().unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, wrong_peer, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            srv.state
+                .clients
+                .get(&uh)
+                .unwrap()
+                .last_activity_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            123
+        );
     }
 }
 

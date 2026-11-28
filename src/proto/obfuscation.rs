@@ -307,6 +307,32 @@ impl TcpObfuscation {
         Ok(&buf[data_start..])
     }
 
+    /// Phase 2 step 1 (streaming): decrypt and verify the 6-byte ack header
+    /// (`MagicSync(4) + Method(1) + PadLen(1)`), returning `PadLen`.
+    pub fn parse_ack_header(&mut self, hdr: &mut [u8; 6]) -> Result<usize, &'static str> {
+        let recv = self.recv_key.as_mut().ok_or("no recv key")?;
+        recv.apply(hdr);
+        let sync = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        if sync != MAGIC_SYNC {
+            return Err("handshake: wrong MagicSync");
+        }
+        if hdr[4] != EM_OBFUSCATE {
+            return Err("handshake: unsupported encryption method");
+        }
+        Ok(hdr[5] as usize)
+    }
+
+    /// Phase 2 step 2 (streaming): decrypt the `PadLen` padding bytes and
+    /// mark the handshake complete.
+    pub fn finish_ack_padding(&mut self, pad: &mut [u8]) -> Result<(), &'static str> {
+        let recv = self.recv_key.as_mut().ok_or("no recv key")?;
+        if !pad.is_empty() {
+            recv.apply(pad);
+        }
+        self.state = CryptState::Encrypting;
+        Ok(())
+    }
+
     /// Decrypt an incoming buffer in-place. No-op when not encrypting.
     pub fn decrypt(&mut self, buf: &mut [u8]) {
         if self.state == CryptState::Encrypting {

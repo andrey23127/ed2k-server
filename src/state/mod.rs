@@ -1417,10 +1417,15 @@ impl ServerState {
 
     /// Resolve a protocol-level `assigned_id` to the connected client.
     ///
-    /// O(1) against the id index instead of a walk over `clients`.
+    /// O(1) against the id index instead of a walk over `clients`. Verifies
+    /// the live session still owns `id` so a retired ID from a replaced
+    /// session cannot resolve to its replacement (issue #64).
     pub fn client_by_assigned_id(&self, id: u32) -> Option<ClientHandle> {
         let uh = *self.client_id_index.get(&id)?;
-        self.clients.get(&uh).map(|e| e.clone())
+        self.clients
+            .get(&uh)
+            .filter(|e| e.assigned_id == id)
+            .map(|e| e.clone())
     }
 
     /// Publish `id → user_hash`. Call whenever a handle enters `clients`.

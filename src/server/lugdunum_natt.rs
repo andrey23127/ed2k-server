@@ -136,7 +136,19 @@ pub struct Seen {
     pub obf: (u32, u8),
     /// Our UDP port it arrived on: a reply must leave from it.
     pub local_port: u16,
+    /// False once the session ends or is replaced, so an earlier session's
+    /// UDP endpoint is never reused for a replacement while preserving the
+    /// rate-limit bucket.
+    pub udp_fresh: bool,
     bucket: crate::admission::TokenBucket,
+}
+
+/// Drop the cached UDP delivery endpoint for `user_hash` when its session
+/// ends or is replaced, while preserving the rate-limit bucket.
+pub fn clear_endpoint(state: &ServerState, user_hash: &[u8; 16]) {
+    if let Some(mut s) = state.lugdunum_natt_seen.get_mut(user_hash) {
+        s.udp_fresh = false;
+    }
 }
 
 /// Why a request was not forwarded. Counted, never answered: Lugdunum sends
@@ -309,7 +321,7 @@ fn deliver(state: &ServerState, target: &ClientHandle, body: Vec<u8>) -> Forward
     let fresh = state
         .lugdunum_natt_seen
         .get(&target.user_hash)
-        .filter(|s| s.at.elapsed() < UDP_FRESH && v4(s.addr.ip()) == v4(target.ip))
+        .filter(|s| s.udp_fresh && s.at.elapsed() < UDP_FRESH && v4(s.addr.ip()) == v4(target.ip))
         .map(|s| (s.addr, s.obf, s.local_port));
     match fresh {
         Some((addr, obf, local_port)) => {
@@ -537,12 +549,14 @@ pub fn handle_request(
                 addr: peer,
                 obf,
                 local_port,
+                udp_fresh: true,
                 bucket: crate::admission::TokenBucket::new(1, 10, now),
             });
         e.at = now;
         e.addr = peer;
         e.obf = obf;
         e.local_port = local_port;
+        e.udp_fresh = true;
         if !e.bucket.take(1, now) {
             return Err(Refused::RateLimited);
         }
@@ -889,5 +903,18 @@ mod tests {
             .filter(|_| handle_request(&s, &req(13, 11), peer, KEY, 6086).is_ok())
             .count();
         assert!((10..=11).contains(&ok), "{ok}");
+    }
+
+    #[test]
+    fn clear_endpoint_stops_udp_delivery_while_keeping_rate_limit() {
+        let s = st();
+        let _a = client(&s, 0xA, 11, [5, 6, 7, 8], NATT);
+        let _b = client(&s, 0xB, 13, [9, 9, 9, 9], NATT);
+        let b_peer: SocketAddr = "9.9.9.9:50000".parse().unwrap();
+        handle_request(&s, &req(11, 13), b_peer, Some((7, 1)), 6090).unwrap();
+        clear_endpoint(&s, &[0xB; 16]);
+        let a_peer: SocketAddr = "5.6.7.8:40000".parse().unwrap();
+        let f = handle_request(&s, &req(13, 11), a_peer, KEY, 6086).unwrap();
+        assert!(matches!(f, Forward::Tcp { .. }), "stale UDP endpoint must not be used");
     }
 }
