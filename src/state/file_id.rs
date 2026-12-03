@@ -919,6 +919,14 @@ impl FileSlab {
                 return false;
             }
             r.sources.retain(|s| &s.user_hash != user_hash);
+            // When a file drops from 2+ sources back down to 0 or 1, move the
+            // remaining Source (if any) back inline and free the spilled heap
+            // buffer. Guarded by `len() <= 1 && spilled()` so popular multi-source
+            // files never reallocate and already-inline records pay only two
+            // integer checks.
+            if r.sources.len() <= 1 && r.sources.spilled() {
+                r.sources.shrink_to_fit();
+            }
             return r.sources.is_empty();
         }
         false
@@ -1545,5 +1553,43 @@ mod tests {
         let (id, _) = slab.get_or_insert(h, big & 0xFFFF_FFFF, "f", a);
         assert_eq!(slab.add_or_refresh_source_sized(&h, big, b, "f"), SizedMerge::Merged(None));
         assert_eq!(slab.get(id).unwrap().size, big);
+    }
+
+    #[test]
+    fn remove_user_source_shrinks_back_to_inline() {
+        let slab = FileSlab::new();
+        let h = [0x47u8; 16];
+        let u1 = [1u8; 16];
+        let u2 = [2u8; 16];
+        let u3 = [3u8; 16];
+        let s1 = Source::new(u1, "1.2.3.4".parse().unwrap(), 4662, true);
+        let s2 = Source::new(u2, "1.2.3.5".parse().unwrap(), 4662, true);
+        let s3 = Source::new(u3, "1.2.3.6".parse().unwrap(), 4662, true);
+
+        let (id, _) = slab.get_or_insert(h, 1234, "f", s1);
+        assert!(!slab.with_record(id, |r| r.sources.spilled()).unwrap());
+        assert_eq!(slab.size_report().3, 0);
+
+        // 2 -> spilled, 3 -> spilled.
+        assert!(slab.add_or_refresh_source(&h, s2));
+        assert!(slab.with_record(id, |r| r.sources.spilled()).unwrap());
+        assert!(slab.size_report().3 > 0);
+        assert!(slab.add_or_refresh_source(&h, s3));
+
+        // 3 -> 2: still >= 2 sources, so stays spilled without reallocating.
+        assert!(!slab.remove_user_source(id, &u3));
+        assert_eq!(slab.with_record(id, |r| r.sources.len()).unwrap(), 2);
+        assert!(slab.with_record(id, |r| r.sources.spilled()).unwrap());
+        assert!(slab.size_report().3 > 0);
+
+        // 2 -> 1: shrinks back inline and frees the heap buffer.
+        assert!(!slab.remove_user_source(id, &u2));
+        assert_eq!(slab.with_record(id, |r| r.sources.len()).unwrap(), 1);
+        assert!(!slab.with_record(id, |r| r.sources.spilled()).unwrap());
+        assert_eq!(slab.size_report().3, 0);
+
+        // Removing the last source reports sourceless and keeps 0 spilled bytes.
+        assert!(slab.remove_user_source(id, &u1));
+        assert_eq!(slab.size_report().3, 0);
     }
 }

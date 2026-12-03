@@ -997,6 +997,32 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
                 state_clean
                     .csam_blocked_hashes
                     .retain(|_, first_seen| first_seen.elapsed() < pub_ttl);
+                // Age csam_unique_ips on the same publisher_blacklist_seconds window
+                // as csam_blocked_hashes (display stat only; publisher bans use
+                // csam_files_by_user / banned_publishers). Hard cap bounds memory under
+                // extreme IP rotation.
+                const CSAM_UNIQUE_IPS_CAP: usize = 65_536;
+                state_clean
+                    .csam_unique_ips
+                    .retain(|_, (_, last_seen)| last_seen.elapsed() < pub_ttl);
+                if state_clean.csam_unique_ips.len() > CSAM_UNIQUE_IPS_CAP {
+                    state_clean
+                        .csam_unique_ips
+                        .retain(|_, (_, last_seen)| last_seen.elapsed() < std::time::Duration::from_secs(24 * 3600));
+                }
+                if state_clean.csam_unique_ips.len() > CSAM_UNIQUE_IPS_CAP {
+                    let n = state_clean.csam_unique_ips.len();
+                    state_clean.csam_unique_ips.clear();
+                    info!(cleared = n, "csam_unique_ips over cap, cleared");
+                }
+                // Safety cap for client_type_stats (currently unpopulated, guarded
+                // against unbounded arbitrary software strings).
+                const CLIENT_TYPE_STATS_CAP: usize = 4_096;
+                if state_clean.client_type_stats.len() > CLIENT_TYPE_STATS_CAP {
+                    let n = state_clean.client_type_stats.len();
+                    state_clean.client_type_stats.clear();
+                    info!(cleared = n, "client_type_stats over cap, cleared");
+                }
                 state_clean
                     .file_aliases
                     .retain(|_, a| a.last_seen.elapsed() < ALIAS_TTL);

@@ -24,7 +24,7 @@ use crate::state::{ServerState, UserHash};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -40,17 +40,64 @@ pub struct Probe {
     pub port: u16,
     pub verdict: Option<bool>,
     pub at: Instant,
-    /// Dials made for this session. The address is the client's word, so
-    /// each dial goes wherever the client points it; this caps how often.
+    /// Dials currently used out of `MAX_DIALS`. Refilled over time at one per
+    /// `DIAL_REFILL_INTERVAL` (issue #67).
     pub dials: u8,
+    /// Anchor timestamp for the dial refill clock (separate from `at`, which
+    /// resets on `mark_pending`/`conclude`/`sweep` so activity never starves
+    /// refill).
+    pub refill_at: Instant,
+    /// True when `start()` skipped launching this pending probe (session dial
+    /// limit or global probe ceiling), so a later `mark_pending` for the same
+    /// `(addr, port)` does not mistake it for an in-flight probe.
+    pub skipped: bool,
     /// Monotonic token per probe entry (issue #66), so a delayed verdict from
     /// an earlier session or superseded attempt cannot apply to a newer one.
     pub gen: u64,
 }
 
 /// Dials per session. The login address and a few `OP_IPV6_UPDATE` changes;
-/// past that a new address stays unpublished.
+/// past that a new address stays unpublished until a dial refills.
 pub const MAX_DIALS: u8 = 4;
+
+/// Interval after which one spent dial is given back to the session, up to
+/// `MAX_DIALS` (issue #67). Keeps the burst cap at 4 (#53) while allowing
+/// long-running sessions to re-test after ISP prefix rotations or pinhole
+/// cycles (at most 48 extra dials/day).
+pub const DIAL_REFILL_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+impl Probe {
+    /// Effective dials used at `now`, accounting for dials returned since `refill_at`.
+    fn effective_dials(&self, now: Instant) -> u8 {
+        if self.dials == 0 {
+            return 0;
+        }
+        let step = DIAL_REFILL_INTERVAL.as_secs();
+        let elapsed = now.saturating_duration_since(self.refill_at).as_secs();
+        let gained = (elapsed / step).min(u64::from(self.dials)) as u8;
+        self.dials - gained
+    }
+
+    /// Give back one dial per full `DIAL_REFILL_INTERVAL` elapsed since
+    /// `refill_at`, preserving any partial interval remainder while dials > 0.
+    fn refill(&mut self, now: Instant) {
+        if self.dials == 0 {
+            self.refill_at = now;
+            return;
+        }
+        let step = DIAL_REFILL_INTERVAL.as_secs();
+        let elapsed = now.saturating_duration_since(self.refill_at).as_secs();
+        let gained = (elapsed / step).min(u64::from(self.dials)) as u8;
+        if gained > 0 {
+            self.dials -= gained;
+            if self.dials == 0 {
+                self.refill_at = now;
+            } else {
+                self.refill_at += DIAL_REFILL_INTERVAL * u32::from(gained);
+            }
+        }
+    }
+}
 
 /// Is the dial-back in force?
 pub fn active(state: &ServerState) -> bool {
@@ -114,14 +161,18 @@ pub fn mark_pending(state: &ServerState, user_hash: UserHash, addr: Ipv6Addr, po
                 state.client_ipv6.insert(user_hash, addr);
                 return false;
             }
-            None => {
+            // In-flight probe: keep waiting for its verdict. If start() skipped
+            // it (session dial limit or global probe ceiling), allow re-queuing.
+            None if !p.skipped => {
                 state.client_ipv6.remove(&user_hash);
                 return false;
             }
-            // Failed: falls through to a new pending entry, same count.
-            Some(false) => {}
+            // Failed or skipped: falls through to a new pending entry, same count.
+            None | Some(false) => {}
         }
     }
+    let now = Instant::now();
+    let (dials, refill_at) = prev.map_or((0, now), |p| (p.dials, p.refill_at));
     state.client_ipv6.remove(&user_hash);
     state.ipv6_probe.insert(
         user_hash,
@@ -129,8 +180,10 @@ pub fn mark_pending(state: &ServerState, user_hash: UserHash, addr: Ipv6Addr, po
             addr,
             port,
             verdict: None,
-            at: Instant::now(),
-            dials: prev.map_or(0, |p| p.dials),
+            at: now,
+            dials,
+            refill_at,
+            skipped: false,
             gen: next_gen(),
         },
     );
@@ -159,6 +212,17 @@ pub fn start(
     port: u16,
     client_flags: u32,
 ) {
+    start_at(state, user_hash, addr, port, client_flags, Instant::now());
+}
+
+fn start_at(
+    state: &Arc<ServerState>,
+    user_hash: UserHash,
+    addr: Ipv6Addr,
+    port: u16,
+    client_flags: u32,
+    now: Instant,
+) {
     let (permit, gen) = {
         let Some(mut p) = state.ipv6_probe.get_mut(&user_hash) else {
             return;
@@ -166,17 +230,25 @@ pub fn start(
         if p.addr != addr || p.port != port || p.verdict.is_some() {
             return;
         }
+        p.refill(now);
         if p.dials >= MAX_DIALS {
+            p.skipped = true;
             drop(p);
             crate::server::holepunch::count(state, "ipv6_probe_skipped_limit");
             return;
         }
         let Some(permit) = state.admission.probes.try_take() else {
+            p.skipped = true;
             drop(p);
             crate::server::holepunch::count(state, "ipv6_probe_skipped_busy");
             return;
         };
+        if p.dials == 0 {
+            // Start the refill clock when the first dial is actually spent.
+            p.refill_at = now;
+        }
         p.dials += 1;
+        p.skipped = false;
         (permit, p.gen)
     };
     crate::server::holepunch::count(state, "ipv6_probe_started");
@@ -221,6 +293,10 @@ pub fn start(
 /// once it has waited a minute, within the session's dials.
 pub fn sweep(state: &Arc<ServerState>) {
     state.ipv6_route.store(detect_route(), Ordering::Relaxed);
+    sweep_at(state, Instant::now());
+}
+
+fn sweep_at(state: &Arc<ServerState>, now: Instant) {
     state
         .ipv6_probe
         .retain(|h, _| state.clients.contains_key(h));
@@ -233,7 +309,11 @@ pub fn sweep(state: &Arc<ServerState>) {
     let stalled: Vec<(UserHash, Ipv6Addr, u16)> = state
         .ipv6_probe
         .iter()
-        .filter(|p| p.verdict.is_none() && p.dials < MAX_DIALS && p.at.elapsed().as_secs() >= 60)
+        .filter(|p| {
+            p.verdict.is_none()
+                && p.effective_dials(now) < MAX_DIALS
+                && now.saturating_duration_since(p.at).as_secs() >= 60
+        })
         .map(|p| (*p.key(), p.addr, p.port))
         .collect();
     for (h, a, probe_port) in stalled {
@@ -246,9 +326,9 @@ pub fn sweep(state: &Arc<ServerState>) {
         };
         if cur == Some(a) && port == probe_port {
             if let Some(mut p) = state.ipv6_probe.get_mut(&h) {
-                p.at = Instant::now();
+                p.at = now;
             }
-            start(state, h, a, port, flags);
+            start_at(state, h, a, port, flags, now);
         }
     }
 }
@@ -498,5 +578,127 @@ mod tests {
         start(&s, h, a, 4662, 0);
         assert_eq!(s.ipv6_probe.get(&h).map(|p| p.dials), Some(0));
         assert_eq!(s.block_stats.get("ipv6_probe_skipped_busy").map(|v| *v), Some(1));
+    }
+
+    /// Issue #67: a long session recovers one dial per `DIAL_REFILL_INTERVAL`
+    /// up to `MAX_DIALS`, while keeping the burst limit at 4.
+    #[tokio::test]
+    async fn dial_budget_refills_over_time() {
+        let s = Arc::new(ServerState::for_test());
+        on(&s);
+        let h = [0x67u8; 16];
+        let _rx = s.register_test_client_at(h, 5, false, 0, "10.0.0.67".parse().unwrap());
+        let mut cfg = (**s.live_cfg.load()).clone();
+        cfg.network.login_timeout_ms = 1;
+        s.live_cfg.store(Arc::new(cfg));
+        s.clients.get_mut(&h).unwrap().port = 1;
+
+        let t0 = Instant::now();
+        for i in 1..=MAX_DIALS {
+            let a = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(i));
+            s.clients.get_mut(&h).unwrap().ipv6 = Some(a);
+            assert!(mark_pending(&s, h, a, 1));
+            start_at(&s, h, a, 1, 0, t0);
+        }
+        assert_eq!(s.ipv6_probe.get(&h).map(|p| p.dials), Some(MAX_DIALS));
+
+        // 5th address immediately and at +29m: still capped.
+        let a5 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5);
+        s.clients.get_mut(&h).unwrap().ipv6 = Some(a5);
+        assert!(mark_pending(&s, h, a5, 1));
+        start_at(&s, h, a5, 1, 0, t0 + Duration::from_secs(29 * 60));
+        assert_eq!(s.block_stats.get("ipv6_probe_skipped_limit").map(|v| *v), Some(1));
+
+        // At +30m: one dial refills and succeeds, consuming the refilled slot (back to 4).
+        assert!(mark_pending(&s, h, a5, 1));
+        start_at(&s, h, a5, 1, 0, t0 + DIAL_REFILL_INTERVAL);
+        assert_eq!(s.ipv6_probe.get(&h).map(|p| p.dials), Some(MAX_DIALS));
+        assert_eq!(s.block_stats.get("ipv6_probe_started").map(|v| *v), Some(u64::from(MAX_DIALS) + 1));
+
+        // A 6th address right after is skipped again (burst stays capped at 1 per interval once empty).
+        let a6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 6);
+        s.clients.get_mut(&h).unwrap().ipv6 = Some(a6);
+        assert!(mark_pending(&s, h, a6, 1));
+        start_at(&s, h, a6, 1, 0, t0 + DIAL_REFILL_INTERVAL);
+        assert_eq!(s.block_stats.get("ipv6_probe_skipped_limit").map(|v| *v), Some(2));
+
+        // After 5 intervals past t0 + 30m: effective_dials and refill saturate cleanly at 0.
+        let far = t0 + DIAL_REFILL_INTERVAL * 6;
+        assert_eq!(s.ipv6_probe.get(&h).unwrap().effective_dials(far), 0);
+        assert!(mark_pending(&s, h, a6, 1));
+        start_at(&s, h, a6, 1, 0, far);
+        assert_eq!(s.ipv6_probe.get(&h).map(|p| p.dials), Some(1));
+    }
+
+    /// Issue #67: re-advertising the same (addr, port) after a limit-skip is not
+    /// mistaken for an in-flight probe and launches once a dial refills.
+    #[tokio::test]
+    async fn same_address_after_limit_skip_retries_once_refilled() {
+        let s = Arc::new(ServerState::for_test());
+        on(&s);
+        let h = [0x68u8; 16];
+        let _rx = s.register_test_client_at(h, 5, false, 0, "10.0.0.68".parse().unwrap());
+        let mut cfg = (**s.live_cfg.load()).clone();
+        cfg.network.login_timeout_ms = 1;
+        s.live_cfg.store(Arc::new(cfg));
+        s.clients.get_mut(&h).unwrap().port = 1;
+
+        let t0 = Instant::now();
+        for i in 1..=MAX_DIALS {
+            let a = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, u16::from(i));
+            s.clients.get_mut(&h).unwrap().ipv6 = Some(a);
+            assert!(mark_pending(&s, h, a, 1));
+            start_at(&s, h, a, 1, 0, t0);
+        }
+
+        // 5th address (same address sent repeatedly): skipped on limit.
+        let a5 = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 5);
+        s.clients.get_mut(&h).unwrap().ipv6 = Some(a5);
+        assert!(mark_pending(&s, h, a5, 1));
+        start_at(&s, h, a5, 1, 0, t0);
+        assert!(s.ipv6_probe.get(&h).unwrap().skipped);
+        assert_eq!(s.ipv6_probe.get(&h).unwrap().verdict, None);
+
+        // Once refilled, mark_pending for the SAME (a5, 1) returns true and launches.
+        assert!(mark_pending(&s, h, a5, 1));
+        start_at(&s, h, a5, 1, 0, t0 + DIAL_REFILL_INTERVAL);
+        assert!(!s.ipv6_probe.get(&h).unwrap().skipped);
+        assert_eq!(s.block_stats.get("ipv6_probe_started").map(|v| *v), Some(u64::from(MAX_DIALS) + 1));
+    }
+
+    /// Issue #67: a pending probe skipped on the dial limit is retried by
+    /// `sweep_at` once a dial has refilled.
+    #[tokio::test]
+    async fn sweep_retries_limit_skipped_probe_after_refill() {
+        let s = Arc::new(ServerState::for_test());
+        on(&s);
+        let h = [0x69u8; 16];
+        let _rx = s.register_test_client_at(h, 5, false, 0, "10.0.0.69".parse().unwrap());
+        let mut cfg = (**s.live_cfg.load()).clone();
+        cfg.network.login_timeout_ms = 1;
+        s.live_cfg.store(Arc::new(cfg));
+        s.clients.get_mut(&h).unwrap().port = 1;
+
+        let t0 = Instant::now();
+        for i in 1..=MAX_DIALS {
+            let a = Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, u16::from(i));
+            s.clients.get_mut(&h).unwrap().ipv6 = Some(a);
+            assert!(mark_pending(&s, h, a, 1));
+            start_at(&s, h, a, 1, 0, t0);
+        }
+
+        let a5 = Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 5);
+        s.clients.get_mut(&h).unwrap().ipv6 = Some(a5);
+        assert!(mark_pending(&s, h, a5, 1));
+        start_at(&s, h, a5, 1, 0, t0);
+        assert_eq!(s.block_stats.get("ipv6_probe_skipped_limit").map(|v| *v), Some(1));
+
+        // Sweep after 2 minutes: still no dial refilled.
+        sweep_at(&s, t0 + Duration::from_secs(120));
+        assert_eq!(s.block_stats.get("ipv6_probe_started").map(|v| *v), Some(u64::from(MAX_DIALS)));
+
+        // Sweep after refill interval: stalled probe is picked up and dialled.
+        sweep_at(&s, t0 + DIAL_REFILL_INTERVAL);
+        assert_eq!(s.block_stats.get("ipv6_probe_started").map(|v| *v), Some(u64::from(MAX_DIALS) + 1));
     }
 }

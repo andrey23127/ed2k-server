@@ -784,12 +784,14 @@ pub struct ServerState {
     /// port, challenge, when). Listed only once the matching 0x97 comes
     /// back, so an unproven registrant never enters the server list.
     pub pending_registrations: DashMap<std::net::Ipv4Addr, (u16, u32, std::time::Instant)>,
-    /// Per-IP CSAM tracker: counts unique IPs that hit CSAM at least once.
-    /// Used to compute "unique users blocked" stat — distinct from total file
-    /// blocks (which can be many per user).
+    /// Per-IP CSAM tracker: counts unique IPs that hit CSAM at least once,
+    /// plus the timestamp of the latest catch for TTL eviction matching
+    /// `csam_blocked_hashes` (`publisher_blacklist_seconds`). Used only to
+    /// compute the "unique users blocked" display stat (`/api/block_stats`);
+    /// publisher banning uses `csam_files_by_user` and `banned_publishers`.
     /// Keyed by source (IPv4 address, IPv6 /64 by default; see
     /// [`ServerState::source_key`]).
-    pub csam_unique_ips: DashMap<std::net::IpAddr, u64>,
+    pub csam_unique_ips: DashMap<std::net::IpAddr, (u64, std::time::Instant)>,
     /// Distinct file hashes that have been blocked by the CSAM filter since
     /// startup. A client that republishes the same blocked file every
     /// keepalive cycle should not inflate the "blocked files" metric — we
@@ -2526,6 +2528,7 @@ impl ServerState {
             .map(|d| d.size_bytes())
             .unwrap_or(0);
         let content_filter_bytes = self.filter.size_bytes();
+        let filter_verdicts_bytes = self.filter.verdicts_bytes();
 
         // ── caches & bookkeeping maps ─────────────────────────────────────────
         let smart_sources_bytes = self.smart_sources.size_bytes();
@@ -2538,6 +2541,36 @@ impl ServerState {
             }
         };
 
+        let catch_slot = (size_of::<FileHash>() + size_of::<CsamCatch>() + 1) as u64;
+        let mut csam_files_by_user_bytes = dm_slots(
+            self.csam_files_by_user.capacity(),
+            UHASH,
+            size_of::<(std::collections::HashMap<FileHash, CsamCatch>, Instant)>(),
+        );
+        for e in self.csam_files_by_user.iter() {
+            let map = &e.value().0;
+            csam_files_by_user_bytes += map.capacity() as u64 * catch_slot;
+            for c in map.values() {
+                csam_files_by_user_bytes += (c.name.capacity() + c.reason.capacity()) as u64;
+            }
+        }
+
+        let mut file_aliases_bytes = dm_slots(
+            self.file_aliases.capacity(),
+            UHASH,
+            size_of::<AliasRecord>(),
+        );
+        for e in self.file_aliases.iter() {
+            let a = e.value();
+            file_aliases_bytes +=
+                (a.names.capacity() * size_of::<std::sync::Arc<str>>()) as u64;
+            for name in &a.names {
+                file_aliases_bytes += (2 * size_of::<usize>() + name.len()) as u64;
+            }
+        }
+
+        let name_db_bytes = self.name_db.get().map_or(0, |db| db.heap_bytes());
+
         let mut misc = 0u64;
         misc += dm_slots(self.our_sent_random_parts.capacity(), SOCKV4, 4 + INSTANT);
         misc += dm_slots(self.seed_server_keys.capacity(), SOCKV4, 4);
@@ -2547,7 +2580,11 @@ impl ServerState {
         misc += dm_slots(self.recent_client_ips.capacity(), IPV4, INSTANT);
         misc += dm_slots(self.verified_servers.capacity(), IPV4, INSTANT);
         misc += dm_slots(self.server_list_added_at.capacity(), IPV4, INSTANT);
-        misc += dm_slots(self.csam_unique_ips.capacity(), IPADDR, 8);
+        misc += dm_slots(
+            self.csam_unique_ips.capacity(),
+            IPADDR,
+            size_of::<(u64, Instant)>(),
+        );
         misc += dm_slots(self.csam_blocked_hashes.capacity(), UHASH, 16);
         misc += dm_slots(self.obf_decode_cache.capacity(), SOCKV4, 9);
         misc += dm_slots(self.banned_bots.capacity(), IPADDR, INSTANT);
@@ -2605,8 +2642,14 @@ impl ServerState {
         let push_channels = self.clients.len() as u64 * PUSH_CHANNEL_EST;
         let clients_total =
             clients_slots + client_strings + framed_bufs + crypt_bufs + task_bytes + push_channels;
-        let filters_total = ipfilter_bytes + geoip_bytes + content_filter_bytes;
-        let other_total = smart_sources_bytes + server_list_bytes + misc;
+        let filters_total =
+            ipfilter_bytes + geoip_bytes + content_filter_bytes + filter_verdicts_bytes;
+        let other_total = smart_sources_bytes
+            + server_list_bytes
+            + csam_files_by_user_bytes
+            + file_aliases_bytes
+            + name_db_bytes
+            + misc;
 
         vec![
             // file slab
@@ -2637,14 +2680,18 @@ impl ServerState {
             ("clients_tasks_est".into(), task_bytes),
             ("clients_push_channels_est".into(), push_channels),
             ("clients_TOTAL".into(), clients_total),
-            // filters (static, loaded at startup)
+            // filters (static, loaded at startup) + verdict cache
             ("filter_ipfilter".into(), ipfilter_bytes),
             ("filter_geoip".into(), geoip_bytes),
             ("filter_content".into(), content_filter_bytes),
+            ("filter_verdicts_cache".into(), filter_verdicts_bytes),
             ("filters_TOTAL".into(), filters_total),
             // caches / bookkeeping
             ("smart_sources_cache".into(), smart_sources_bytes),
             ("server_list".into(), server_list_bytes),
+            ("csam_files_by_user".into(), csam_files_by_user_bytes),
+            ("file_aliases".into(), file_aliases_bytes),
+            ("name_db".into(), name_db_bytes),
             ("misc_maps".into(), misc),
             ("other_TOTAL".into(), other_total),
             // grand total
@@ -3431,5 +3478,63 @@ mod several_servers_per_ip {
         assert!(!st.is_gossiped_ip(Ipv4Addr::new(203, 0, 113, 8)));
         st.our_sent_random_parts.insert(SocketAddrV4::new(ip, 5555), (7, Instant::now()));
         assert_eq!(st.sent_random_parts_for_ip(ip), vec![(5555, 7)]);
+    }
+}
+
+#[cfg(test)]
+mod memsize_tests {
+    use super::*;
+
+    #[test]
+    fn memsize_report_tracks_caches_and_subtotals() {
+        let s = ServerState::for_test();
+        let u = [1u8; 16];
+        let fh = [2u8; 16];
+
+        // Populate csam_files_by_user, file_aliases, filter.verdicts, and name_db.
+        s.record_csam_file_for_user(
+            u,
+            fh,
+            "blocked-example-name.avi",
+            12345,
+            crate::filter::Layer::L1Jargon,
+            "term",
+            3,
+            std::time::Duration::from_secs(3600),
+            std::time::Duration::from_secs(3600),
+        );
+        s.note_alias(fh, 10 * 1024 * 1024, &Arc::from("first.mkv"), &Arc::from("second.mkv"));
+        let _ = s.filter.is_withheld(&fh, "allowed-example-name.mkv");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::name_db::NameDb::open(
+            &dir.path().join("names.db"),
+            crate::name_db::Settings {
+                flush_secs: 60,
+                max_pending: 100,
+                queue: 1024,
+                cache_mb: 2,
+                names_per_hash: 20,
+                publishers_per_name: 100,
+            },
+        )
+        .unwrap();
+        let _ = s.name_db.set(db);
+
+        let report: std::collections::HashMap<String, u64> =
+            s.memsize_report().into_iter().collect();
+        assert!(report["csam_files_by_user"] > 0);
+        assert!(report["file_aliases"] > 0);
+        assert!(report["filter_verdicts_cache"] > 0);
+        assert!(report["name_db"] > 0);
+
+        let sum_totals = report["slab_TOTAL"]
+            + report["keyword_TOTAL"]
+            + report["names_TOTAL"]
+            + report["user_files_TOTAL"]
+            + report["clients_TOTAL"]
+            + report["filters_TOTAL"]
+            + report["other_TOTAL"];
+        assert_eq!(report["GRAND_TOTAL_tracked"], sum_totals);
     }
 }

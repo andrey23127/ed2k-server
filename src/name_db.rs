@@ -167,12 +167,14 @@ pub struct NameDbStats {
     pub capped: AtomicU64,
     pub errors: AtomicU64,
     pub pending: AtomicU64,
+    pub heap_bytes: AtomicU64,
 }
 
 pub struct NameDb {
     tx: SyncSender<Msg>,
     pub stats: Arc<NameDbStats>,
     pub path: PathBuf,
+    queue_cap: usize,
     done: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
@@ -199,7 +201,8 @@ impl NameDb {
         let salt = salt(&conn)?;
         let stats = Arc::new(NameDbStats::default());
         load_counts(&conn, &stats);
-        let (tx, rx) = std::sync::mpsc::sync_channel(s.queue.max(1024));
+        let queue_cap = s.queue.max(1024);
+        let (tx, rx) = std::sync::mpsc::sync_channel(queue_cap);
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let w = Writer {
             conn,
@@ -208,13 +211,22 @@ impl NameDb {
             stats: Arc::clone(&stats),
             pending: HashMap::new(),
             new_per_hash: HashMap::new(),
+            pending_extra_bytes: 0,
             done: Arc::clone(&done),
         };
         std::thread::Builder::new()
             .name("name-db".into())
             .spawn(move || w.run(rx))
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        Ok(NameDb { tx, stats, path: path.to_path_buf(), done })
+        Ok(NameDb { tx, stats, path: path.to_path_buf(), queue_cap, done })
+    }
+
+    /// Approximate Rust/jemalloc heap bytes held by the bounded channel buffer
+    /// plus the writer thread's pending batch maps (SQLite's own page cache
+    /// lives in C/glibc malloc, not jemalloc). For /api/memsize.
+    pub fn heap_bytes(&self) -> u64 {
+        (self.queue_cap * std::mem::size_of::<Msg>()) as u64
+            + self.stats.heap_bytes.load(Ordering::Relaxed)
     }
 
     /// From the offer path: never blocks.
@@ -432,6 +444,7 @@ struct Writer {
     pending: HashMap<([u8; 16], i64), (String, Change)>,
     /// Names of a hash waiting to be inserted, for the per-hash cap.
     new_per_hash: HashMap<[u8; 16], u32>,
+    pending_extra_bytes: usize,
     done: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
@@ -443,6 +456,36 @@ fn now_unix() -> i64 {
 }
 
 impl Writer {
+    fn entry_extra_bytes(name: &String, ch: &Change) -> usize {
+        let mut n = name.capacity();
+        match ch {
+            Change::New { rule, pubs, .. } => {
+                n += rule.as_ref().map_or(0, |r| r.capacity());
+                n += pubs.capacity() * std::mem::size_of::<(u32, u32)>();
+            }
+            Change::Update { pubs, verdict, .. } => {
+                n += pubs.capacity() * std::mem::size_of::<(u32, u32)>();
+                if let Some((_, Some(r))) = verdict {
+                    n += r.capacity();
+                }
+            }
+        }
+        n
+    }
+
+    fn publish_heap_bytes(&self) {
+        let pend_slot = std::mem::size_of::<([u8; 16], i64)>()
+            + std::mem::size_of::<(String, Change)>()
+            + 1;
+        let nph_slot = std::mem::size_of::<[u8; 16]>()
+            + std::mem::size_of::<u32>()
+            + 1;
+        let bytes = self.pending.capacity() * pend_slot
+            + self.new_per_hash.capacity() * nph_slot
+            + self.pending_extra_bytes;
+        self.stats.heap_bytes.store(bytes as u64, Ordering::Relaxed);
+    }
+
     fn run(mut self, rx: Receiver<Msg>) {
         let every = Duration::from_secs(self.s.flush_secs.max(10));
         let mut next = Instant::now() + every;
@@ -497,7 +540,8 @@ impl Writer {
         let key = (e.hash, nkey);
 
         // Already waiting: fold in.
-        if let Some((_, ch)) = self.pending.get_mut(&key) {
+        if let Some((stored_name, ch)) = self.pending.get_mut(&key) {
+            let before = Self::entry_extra_bytes(stored_name, ch);
             match ch {
                 Change::New { layer, rule, listed, pubs, .. } => {
                     if *layer == 0 && e.layer != 0 {
@@ -522,6 +566,9 @@ impl Writer {
                     *listed |= e.listed;
                 }
             }
+            let after = Self::entry_extra_bytes(stored_name, ch);
+            self.pending_extra_bytes = self.pending_extra_bytes.saturating_sub(before) + after;
+            self.publish_heap_bytes();
             return Ok(());
         }
 
@@ -549,13 +596,10 @@ impl Writer {
                 if added == 0 && verdict.is_none() && new_bits == 0 {
                     return Ok(());
                 }
-                self.pending.insert(
-                    key,
-                    (
-                        String::new(),
-                        Change::Update { id, pubs, added_pubs: added, verdict, listed: new_bits },
-                    ),
-                );
+                let name = String::new();
+                let ch = Change::Update { id, pubs, added_pubs: added, verdict, listed: new_bits };
+                self.pending_extra_bytes += Self::entry_extra_bytes(&name, &ch);
+                self.pending.insert(key, (name, ch));
             }
             None => {
                 let waiting = self.new_per_hash.get(&e.hash).copied().unwrap_or(0);
@@ -569,23 +613,20 @@ impl Writer {
                 }
                 *self.new_per_hash.entry(e.hash).or_insert(0) += 1;
                 let name = std::mem::take(&mut e.name);
-                self.pending.insert(
-                    key,
-                    (
-                        name,
-                        Change::New {
-                            size: e.size,
-                            layer: e.layer,
-                            rule: e.rule.take(),
-                            listed: e.listed,
-                            pubs: vec![publisher],
-                            at: now_unix(),
-                        },
-                    ),
-                );
+                let ch = Change::New {
+                    size: e.size,
+                    layer: e.layer,
+                    rule: e.rule.take(),
+                    listed: e.listed,
+                    pubs: vec![publisher],
+                    at: now_unix(),
+                };
+                self.pending_extra_bytes += Self::entry_extra_bytes(&name, &ch);
+                self.pending.insert(key, (name, ch));
             }
         }
         self.stats.pending.store(self.pending.len() as u64, Ordering::Relaxed);
+        self.publish_heap_bytes();
         Ok(())
     }
 
@@ -594,10 +635,13 @@ impl Writer {
         self.new_per_hash.clear();
         if n == 0 {
             self.stats.seen.store(0, Ordering::Relaxed);
+            self.publish_heap_bytes();
             return;
         }
         let started = Instant::now();
         let mut batch: Vec<(([u8; 16], i64), (String, Change))> = self.pending.drain().collect();
+        self.pending_extra_bytes = 0;
+        self.publish_heap_bytes();
         // Sorted by key: neighbouring rows share pages.
         batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         match self.write(batch) {

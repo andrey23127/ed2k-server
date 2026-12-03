@@ -530,6 +530,8 @@ mod tests {
                 verdict: Some(true),
                 at: std::time::Instant::now(),
                 dials: 1,
+                refill_at: std::time::Instant::now(),
+                skipped: false,
                 gen: 1,
             },
         );

@@ -208,6 +208,14 @@ impl ContentFilter {
         n
     }
 
+    /// Heap bytes held by the serving-path verdict cache (`verdicts` DashMap).
+    pub fn verdicts_bytes(&self) -> u64 {
+        let slot = (std::mem::size_of::<[u8; 16]>()
+            + std::mem::size_of::<(u64, u64, bool)>()
+            + 1) as u64;
+        self.verdicts.capacity() as u64 * slot
+    }
+
     pub fn with_hash_blocklist(self, hashes: impl IntoIterator<Item = [u8; 16]>) -> Self {
         // Builder: merge into the current (normally empty) blocklist.
         let mut set: HashSet<[u8; 16]> = (*self.hash_blocklist.load_full()).clone();

@@ -262,10 +262,13 @@ pub fn handle_offerfiles(
                         .entry(layer.stat_key().to_string())
                         .or_insert(0) += 1;
                     if counts {
-                        *state
+                        let now = std::time::Instant::now();
+                        let mut e = state
                             .csam_unique_ips
                             .entry(state.source_key(client.ip))
-                            .or_insert(0) += 1;
+                            .or_insert((0, now));
+                        e.0 += 1;
+                        e.1 = now;
                     }
                 }
                 // Q1: ban CSAM publishers by USER_HASH (stable across the IP

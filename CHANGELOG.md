@@ -2,6 +2,30 @@
 
 Earlier releases are described in their release commit messages.
 
+## 0.9.91
+
+### IPv6 dial-back refill (issue #67) and memory/audit improvements
+
+- **IPv6 dial-back refill (issue #67):** `ipv6_probe::Probe` now returns one spent
+  dial per `DIAL_REFILL_INTERVAL` (`30 min`), keeping the burst cap at
+  `MAX_DIALS = 4` (`#53`) while allowing long-running sessions to re-test after
+  ISP prefix rotations or IGD2 pinhole toggles (at most 48 extra dials/day).
+  `mark_pending` and `sweep` also recover a probe that was skipped on the dial
+  limit once a dial refills.
+- **Unbounded map cleanup:** `csam_unique_ips` now tracks the latest catch
+  timestamp and is aged out on `publisher_blacklist_seconds` alongside
+  `csam_blocked_hashes` (with a `65,536` safety cap); `client_type_stats` also
+  carries a `4,096`-entry safety cap. Publisher banning (`csam_files_by_user` +
+  `banned_publishers`) is untouched.
+- **Inline source shrinking:** `FileSlab::remove_user_source` now calls
+  `shrink_to_fit()` on `SmallVec<[Source; 1]>` when a file drops to `0` or `1`
+  sources while spilled, reclaiming spilled heap buffers without reallocating
+  multi-source files (`2+`).
+- **`/api/memsize` accounting:** `ServerState::memsize_report()` now reports
+  `csam_files_by_user`, `file_aliases`, `name_db` (channel buffer + pending
+  writer maps), and `filter_verdicts_cache`, plus the updated `(u64, Instant)`
+  slot width for `csam_unique_ips`.
+
 ## 0.9.90
 
 ### Session replacement, NAT-T state, IPv6 dial-back, and handshake audit (issues #64–#66)
