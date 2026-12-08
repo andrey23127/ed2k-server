@@ -4,6 +4,27 @@ Earlier releases are described in their release commit messages.
 
 ## 0.9.91
 
+### Cross-server NAT callback: forward requester user hash (issue #68)
+
+- **Optional requester hash on foreign `0xA6`:** `lugdunum_natt::handle_foreign`
+  now reads an optional 16-byte requester user hash at `payload[9..25]` when
+  the foreign `0xA6` payload is at least 25 bytes, preserving backward
+  compatibility for 8–24 byte requests.
+- **Extension wake with hash:** For a target with the hole-punch extension
+  (`0x100000`) and a request carrying the user hash, the `0x37` / `0xA7` wake
+  is built with `body()` (27 bytes with `0x80` set in `crypt` and the
+  requester hash when both sides support the crypt layer and one asks for it,
+  else 11 bytes), letting targets obfuscate punches when both sides require
+  obfuscation. Without a requester hash `wake_body()` stays unchanged, and
+  Lugdunum-only targets still never receive a hash.
+
+### `server.met` non-empty peer filter
+
+- **Exclude empty peers from `server.met`:** `server_met::standing()` (and
+  thus `server_met::collect()` and the Peers tab `server.met` column) now
+  requires `users > 0 && files > 0` in `peer_info` alongside verification and
+  a known `ServerKey`, so empty servers are no longer exported into `server.met`.
+
 ### IPv6 dial-back refill (issue #67) and memory/audit improvements
 
 - **IPv6 dial-back refill (issue #67):** `ipv6_probe::Probe` now returns one spent

@@ -36,17 +36,21 @@
 //! - Requests are rate limited per requester (a burst of 10, then one a
 //!   second); aMule itself sends at most 20 a minute per server.
 //!
-//! **Cross-server (issue #40).** A client logged in to another server can
+//! **Cross-server (issues #40, #68).** A client logged in to another server can
 //! reach a target logged in here: it learns the target's server and LowID
 //! from source exchange, takes this server's UDP key from the status ping
-//! and sends `0xA6` `<target_id><0>[<crypt 1>]`, obfuscated. Requester id 0
-//! marks it foreign. The key is `IPObfuscate(secret, sender IP)`, so a
+//! and sends `0xA6` `<target_id><0>[<crypt 1>[<hash 16>]]`, obfuscated. Requester
+//! id 0 marks it foreign. The key is `IPObfuscate(secret, sender IP)`, so a
 //! datagram that decodes proves the sender's IP; its source port is the
-//! requester's endpoint. The target gets the usual `0x37` with requester id
-//! 0, and no hash (the server does not know the requester's); for a target
-//! with the extension a required crypt layer on either side only needs
+//! requester's endpoint. When the target has the extension (`0x100000`) and the
+//! request carries the optional requester user hash (25+ bytes total), the wake
+//! (`0x37` or `0xA7`) includes that hash with bit `0x80` set in `crypt` under
+//! the same rule as a same-server forward (both sides support the crypt layer
+//! and one asks for it); otherwise the wake stays 11 bytes with no hash. For a
+//! target with the extension a required crypt layer on either side only needs
 //! support on the other, since the requester dials with the target's hash
-//! from the `0xA7` (0.9.87). A target with
+//! from the `0xA7` (0.9.87) and the target gets the requester's hash when
+//! provided (issue #68). A target with
 //! the extension (0x100000) answers with `0x9F`; the requester then gets
 //! `0xA7` `<target_ip><target_udp_port><target_id><crypt><hash>` by UDP,
 //! obfuscated, from the port it wrote to; without that `0x9F` within 3 s,
@@ -280,9 +284,9 @@ pub fn crypt_compatible(a: u8, b: u8) -> bool {
     !((a & 4 != 0 && b & 1 == 0) || (b & 4 != 0 && a & 1 == 0))
 }
 
-/// The wake-up body for a foreign request to a target with the extension:
-/// `<ip><port><id 0><crypt>`, no hash (the server has none), the requester's
-/// setting as it sent it.
+/// The wake-up body for a foreign request to a target with the extension when
+/// the requester sent no user hash: `<ip><port><id 0><crypt>`, no hash, the
+/// requester's setting as it sent it.
 fn wake_body(ip: Ipv4Addr, port: u16, id: u32, crypt: u8) -> Vec<u8> {
     let mut b = Vec::with_capacity(11);
     b.extend_from_slice(&ip.octets());
@@ -366,6 +370,8 @@ pub fn handle_foreign(
     }
     let target_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
     let requester_crypt = payload.get(8).map_or(0, |b| b & 7);
+    let requester_hash: Option<[u8; 16]> =
+        (payload.len() >= 25).then(|| payload[9..25].try_into().unwrap());
     let ip = v4(peer.ip()).ok_or(Refused::WrongAddress)?;
     let now = Instant::now();
     {
@@ -412,7 +418,15 @@ pub fn handle_foreign(
         if !crypt_compatible(requester_crypt, target_crypt) {
             return Err(Refused::CryptMismatch);
         }
-        wake_body(ip, peer.port(), 0, requester_crypt)
+        // When the requester includes its user hash (issue #68), forward it
+        // under the same rule as a same-server callback; without it, keep
+        // wake_body() so a pair where one side requires the layer is not
+        // refused.
+        match requester_hash {
+            Some(hash) => body(ip, peer.port(), 0, requester_crypt, Some(&hash), target_crypt)
+                .ok_or(Refused::CryptMismatch)?,
+            None => wake_body(ip, peer.port(), 0, requester_crypt),
+        }
     } else {
         // A Lugdunum-only target dials the requester itself, with no hash
         // to obfuscate with: a required layer stops it, as before.
@@ -916,5 +930,141 @@ mod tests {
         let a_peer: SocketAddr = "5.6.7.8:40000".parse().unwrap();
         let f = handle_request(&s, &req(13, 11), a_peer, KEY, 6086).unwrap();
         assert!(matches!(f, Forward::Tcp { .. }), "stale UDP endpoint must not be used");
+    }
+
+    fn foreign_with_hash(target: u32, crypt: u8, hash: &[u8; 16]) -> Vec<u8> {
+        let mut p = foreign(target);
+        p.push(crypt);
+        p.extend_from_slice(hash);
+        p
+    }
+
+    #[test]
+    fn foreign_request_forwards_requester_hash_to_extension_target() {
+        let s = st();
+        let req_hash = [0xA; 16];
+        let _req_both = client(&s, 0xB, 13, [9, 9, 9, 1], EXT | 0xE00); // requires
+        let _sup_only = client(&s, 0xC, 15, [9, 9, 9, 2], EXT | 0x200); // supports
+        let _none = client(&s, 0xD, 17, [9, 9, 9, 3], EXT); // no crypt
+        let peer = |i: u8| -> SocketAddr { format!("5.6.7.{i}:40000").parse().unwrap() };
+
+        // Both require: 27-byte TCP 0x37 with 0x80 set and requester hash.
+        let (f, answer) =
+            handle(&s, &foreign_with_hash(13, 0x07, &req_hash), peer(1), KEY, 6086).unwrap();
+        assert!(answer.is_some());
+        let Forward::Tcp { target, frame } = f else {
+            panic!("{f:?}");
+        };
+        assert_eq!(target, [0xB; 16]);
+        assert_eq!(frame.opcode, OP_NAT_CALLBACK_TCP);
+        assert_eq!(frame.payload.len(), 27);
+        assert_eq!(&frame.payload[..10], &[5, 6, 7, 1, 0x40, 0x9C, 0, 0, 0, 0]);
+        assert_eq!(frame.payload[10], 0x07 | 0x80);
+        assert_eq!(&frame.payload[11..27], &req_hash);
+
+        // One asks/requires and the other supports: hash forwarded in both directions.
+        let (f, _) =
+            handle(&s, &foreign_with_hash(15, 0x03, &req_hash), peer(2), KEY, 6086).unwrap();
+        let Forward::Tcp { frame, .. } = f else { panic!("{f:?}") };
+        assert_eq!(frame.payload.len(), 27);
+        assert_eq!(frame.payload[10], 0x03 | 0x80);
+        assert_eq!(&frame.payload[11..27], &req_hash);
+
+        let (f, _) =
+            handle(&s, &foreign_with_hash(13, 0x01, &req_hash), peer(3), KEY, 6086).unwrap();
+        let Forward::Tcp { frame, .. } = f else { panic!("{f:?}") };
+        assert_eq!(frame.payload.len(), 27);
+        assert_eq!(frame.payload[10], 0x01 | 0x80);
+        assert_eq!(&frame.payload[11..27], &req_hash);
+
+        // Neither asks (support+support or none+none): 11 bytes, no hash and no 0x80.
+        let (f, _) =
+            handle(&s, &foreign_with_hash(15, 0x01, &req_hash), peer(4), KEY, 6086).unwrap();
+        let Forward::Tcp { frame, .. } = f else { panic!("{f:?}") };
+        assert_eq!(frame.payload, vec![5, 6, 7, 4, 0x40, 0x9C, 0, 0, 0, 0, 0x01]);
+
+        let (f, _) =
+            handle(&s, &foreign_with_hash(17, 0x00, &req_hash), peer(5), KEY, 6086).unwrap();
+        let Forward::Tcp { frame, .. } = f else { panic!("{f:?}") };
+        assert_eq!(frame.payload, vec![5, 6, 7, 5, 0x40, 0x9C, 0, 0, 0, 0, 0x00]);
+
+        // Incompatible crypt (one requires, other does not support): refused.
+        assert_eq!(
+            handle(&s, &foreign_with_hash(17, 0x07, &req_hash), peer(6), KEY, 6086).unwrap_err(),
+            Refused::CryptMismatch
+        );
+        assert_eq!(
+            handle(&s, &foreign_with_hash(13, 0x00, &req_hash), peer(7), KEY, 6086).unwrap_err(),
+            Refused::CryptMismatch
+        );
+
+        // Partial trailing hash (< 25 bytes) is treated as absent -> 11-byte wake_body.
+        let mut short_hash = foreign(13);
+        short_hash.push(0x07);
+        short_hash.extend_from_slice(&req_hash[..15]); // 24 bytes total
+        let (f, answer) = handle(&s, &short_hash, peer(8), KEY, 6086).unwrap();
+        assert!(answer.is_some());
+        let Forward::Tcp { frame, .. } = f else { panic!("{f:?}") };
+        assert_eq!(frame.payload, vec![5, 6, 7, 8, 0x40, 0x9C, 0, 0, 0, 0, 0x07]);
+    }
+
+    #[test]
+    fn foreign_request_forwards_requester_hash_by_udp_when_fresh() {
+        let s = st();
+        let req_hash = [0xA; 16];
+        let _b = client(&s, 0xB, 13, [9, 9, 9, 9], EXT | 0xE00);
+        // Seed fresh UDP endpoint for B.
+        s.lugdunum_natt_seen.insert(
+            [0xB; 16],
+            Seen {
+                at: Instant::now(),
+                addr: "9.9.9.9:50000".parse().unwrap(),
+                obf: (7, 1),
+                local_port: 6090,
+                udp_fresh: true,
+                bucket: crate::admission::TokenBucket::new(1, 10, Instant::now()),
+            },
+        );
+        let peer: SocketAddr = "5.6.7.8:40000".parse().unwrap();
+        let (f, answer) =
+            handle(&s, &foreign_with_hash(13, 0x07, &req_hash), peer, KEY, 6086).unwrap();
+        assert!(answer.is_some());
+        let Forward::Udp {
+            addr,
+            obf,
+            local_port,
+            packet,
+        } = f
+        else {
+            panic!("{f:?}");
+        };
+        assert_eq!((addr, obf, local_port), ("9.9.9.9:50000".parse().unwrap(), (7, 1), 6090));
+        assert_eq!(packet.len(), 2 + 27);
+        assert_eq!(&packet[..2], &[0xE3, OP_NAT_CALLBACK_UDP]);
+        assert_eq!(&packet[2..12], &[5, 6, 7, 8, 0x40, 0x9C, 0, 0, 0, 0]);
+        assert_eq!(packet[12], 0x07 | 0x80);
+        assert_eq!(&packet[13..29], &req_hash);
+    }
+
+    #[test]
+    fn foreign_request_with_hash_keeps_lugdunum_only_target_unchanged() {
+        let s = st();
+        let req_hash = [0xA; 16];
+        let _asks = client(&s, 0xB, 13, [9, 9, 9, 1], NATT | 0x600); // no EXT
+        let _reqs = client(&s, 0xC, 15, [9, 9, 9, 2], NATT | 0xE00); // no EXT, requires
+        let peer: SocketAddr = "5.6.7.8:40000".parse().unwrap();
+
+        // Lugdunum-only target never receives the requester's hash.
+        let (f, answer) =
+            handle(&s, &foreign_with_hash(13, 0x03, &req_hash), peer, KEY, 6086).unwrap();
+        assert!(answer.is_none());
+        let Forward::Tcp { frame, .. } = f else { panic!("{f:?}") };
+        assert_eq!(frame.payload, vec![5, 6, 7, 8, 0x40, 0x9C, 0, 0, 0, 0, 0x03]);
+
+        // Lugdunum-only target requiring crypt is still refused even if requester sent a hash.
+        assert_eq!(
+            handle(&s, &foreign_with_hash(15, 0x07, &req_hash), peer, KEY, 6086).unwrap_err(),
+            Refused::CryptMismatch
+        );
     }
 }

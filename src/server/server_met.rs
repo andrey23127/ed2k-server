@@ -2,8 +2,9 @@
 //!
 //! Lugdunum wrote one every minute (`autoservlist`) from its own peers. This
 //! writes one every `[server_met] interval_secs` to `[server_met] path`, from
-//! the peers on the Peers tab that are verified and whose ServerKey is known,
-//! minus `[server_met] exclude`, plus this server unless `include_self` is off.
+//! the peers on the Peers tab that are verified, have a known ServerKey, and
+//! report both `users > 0` and `files > 0`, minus `[server_met] exclude`, plus
+//! this server unless `include_self` is off.
 //!
 //! The format is the one every reader takes:
 //!
@@ -221,7 +222,7 @@ pub fn parse_excludes(list: &[String]) -> (Vec<Exclude>, Vec<String>) {
 pub enum Standing {
     In,
     Excluded,
-    /// Not verified, or no ServerKey yet.
+    /// Not verified, no ServerKey yet, or empty (`users == 0` or `files == 0`).
     NotQualified,
 }
 
@@ -229,9 +230,17 @@ pub fn standing(state: &ServerState, server: SocketAddrV4, excludes: &[Exclude])
     let has_key = state.seed_server_keys.contains_key(&server);
     let verified = state.verified_sockets.contains_key(&server) || has_key;
     if !(verified && has_key) {
+        return Standing::NotQualified;
+    }
+    if excludes.iter().any(|e| e.matches(server)) {
+        return Standing::Excluded;
+    }
+    let non_empty = state
+        .peer_info
+        .get(&server)
+        .is_some_and(|i| i.users.unwrap_or(0) > 0 && i.files.unwrap_or(0) > 0);
+    if !non_empty {
         Standing::NotQualified
-    } else if excludes.iter().any(|e| e.matches(server)) {
-        Standing::Excluded
     } else {
         Standing::In
     }
@@ -424,5 +433,64 @@ mod tests {
         assert!(ex("0.0.0.0/0").matches(b));
         let (ok, bad) = parse_excludes(&["1.2.3.4".into(), "nonsense".into(), "1.2.3.0/33".into()]);
         assert_eq!((ok.len(), bad.len()), (1, 2));
+    }
+
+    fn seed_peer(
+        state: &ServerState,
+        addr: SocketAddrV4,
+        users: Option<u32>,
+        files: Option<u32>,
+    ) {
+        state.seed_server_keys.insert(addr, 0x1234_5678);
+        if users.is_some() || files.is_some() {
+            let mut info = crate::state::PeerInfo::default();
+            info.users = users;
+            info.files = files;
+            state.peer_info.insert(addr, info);
+        }
+    }
+
+    #[tokio::test]
+    async fn standing_and_collect_require_non_zero_users_and_files() {
+        let good: SocketAddrV4 = "1.1.1.1:4661".parse().unwrap();
+        let zero_users: SocketAddrV4 = "1.1.1.2:4661".parse().unwrap();
+        let zero_files: SocketAddrV4 = "1.1.1.3:4661".parse().unwrap();
+        let both_zero: SocketAddrV4 = "1.1.1.4:4661".parse().unwrap();
+        let no_info: SocketAddrV4 = "1.1.1.5:4661".parse().unwrap();
+        let excluded: SocketAddrV4 = "1.1.1.6:4661".parse().unwrap();
+
+        let s = ServerState::for_test();
+        let mut cfg = (**s.live_cfg.load()).clone();
+        cfg.server_met.include_self = false;
+        cfg.server_met.exclude = vec![excluded.to_string()];
+        s.live_cfg.store(std::sync::Arc::new(cfg));
+
+        let excludes = vec![Exclude::Server(excluded)];
+        for &(addr, u, f) in &[
+            (good, Some(10), Some(100)),
+            (zero_users, Some(0), Some(100)),
+            (zero_files, Some(10), Some(0)),
+            (both_zero, Some(0), Some(0)),
+            (no_info, None, None),
+            (excluded, Some(50), Some(500)),
+        ] {
+            seed_peer(&s, addr, u, f);
+        }
+        *s.server_list.write().await = vec![good, zero_users, zero_files, both_zero, no_info, excluded];
+
+        assert_eq!(standing(&s, good, &excludes), Standing::In);
+        assert_eq!(standing(&s, zero_users, &excludes), Standing::NotQualified);
+        assert_eq!(standing(&s, zero_files, &excludes), Standing::NotQualified);
+        assert_eq!(standing(&s, both_zero, &excludes), Standing::NotQualified);
+        assert_eq!(standing(&s, no_info, &excludes), Standing::NotQualified);
+        assert_eq!(standing(&s, excluded, &excludes), Standing::Excluded);
+
+        let entries = collect(&s).await.expect("good peer should qualify");
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].ip, entries[0].port), (*good.ip(), good.port()));
+
+        // Only empty peers left -> collect() returns None.
+        *s.server_list.write().await = vec![zero_users, zero_files, both_zero, no_info];
+        assert!(collect(&s).await.is_none());
     }
 }

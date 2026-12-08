@@ -1877,7 +1877,7 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
                     }
                     warned_excludes = Some(sm.exclude.clone());
                     match server_met::collect(&state_sm).await {
-                        None => warn!("server.met not written: no peer is verified with a known ServerKey; the previous file stays"),
+                        None => warn!("server.met not written: no peer is verified with a known ServerKey and non-zero users/files; the previous file stays"),
                         Some(entries) => {
                             let bytes = server_met::build(&entries);
                             let dest = server_met::target(&sm.path);

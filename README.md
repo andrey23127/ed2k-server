@@ -606,9 +606,10 @@ tuning, then off again. Switched off, the table is cleared within a minute.
 
 ### `[server_met]`
 A `server.met` written from the peer list every `interval_secs`, as Lugdunum's
-`autoservlist` did: the peers on the Peers tab that are verified **and** whose
-ServerKey is known, minus `exclude`, and this server first. The Peers tab
-shows each peer's standing in a `server.met` column while `path` is set.
+`autoservlist` did: the peers on the Peers tab that are verified, whose
+ServerKey is known, **and** that report both `users > 0` and `files > 0`, minus
+`exclude`, and this server first. The Peers tab shows each peer's standing in
+a `server.met` column while `path` is set.
 
 | Key | Meaning | Apply |
 |---|---|---|
@@ -1199,8 +1200,8 @@ LowID). Agreed with aMule and emule-qt. Off with
 |---|---|
 | Is it offered? | `0x100000` in the UDP flags of the status reply (`0x97`, plain and obfuscated, to clients and servers) and in `ST_UDPFLAGS` at login. Lugdunum 17.15 ignores the bit |
 | Key | the status ping gives the requester this server's UDP key, `IPObfuscate(secret, requester IP)`, valid only for that address |
-| Request, requester → target's server, UDP | `0xA6` `<target_id 4><0 4>[<crypt 1>]`, server-key obfuscated, to the obfuscation UDP port. Requester id `0` marks it foreign. `crypt` (optional) is the requester's `(CT_SERVER_FLAGS >> 9) & 7`; absent means 0. The source port is the requester's endpoint |
-| Wake, server → target | the usual `0x37` (or `0xA7` when the target asked for a callback itself within 20 s): `<requester_ip><requester_udp_port><0><crypt>`, never with a hash, since the server doesn't know the requester's. No `0x61` follows a `0x37` with requester id 0: the target punches towards the requester's endpoint and waits to be dialled |
+| Request, requester → target's server, UDP | `0xA6` `<target_id 4><0 4>[<crypt 1>[<hash 16>]]`, server-key obfuscated, to the obfuscation UDP port. Requester id `0` marks it foreign. `crypt` (optional) is the requester's `(CT_SERVER_FLAGS >> 9) & 7`; absent means 0. `hash` (optional, issue #68) is the requester's 16-byte user hash. The source port is the requester's endpoint |
+| Wake, server → target | `0x37` (or `0xA7` when the target asked for a callback itself within 20 s): `<requester_ip 4><requester_udp_port 2><0 4><crypt 1>`, plus the requester's user hash (16) with `0x80` set in `crypt` when the target has the extension (`0x100000`), the request carried the hash, both sides support the crypt layer and one asks for it (issue #68); otherwise 11 bytes with no hash. No `0x61` follows a `0x37` with requester id 0: the target punches towards the requester's endpoint and waits to be dialled |
 | Answer, server → requester, UDP | only when the target has the extension: on its first `0x9F`, or after 3 s, `0xA7` `<target_ip><target_udp_port><target_id><crypt><hash 16>`, obfuscated with the requester's key, from the port the request arrived on, and resent at +1.2 s and +3 s like `0x61` (the requester ignores copies after the first). `crypt` is the target's setting, with `0x80` when both use the crypt layer and one asks for it; the hash is always there. The port is the target's fresh `0x9F` port, else the one the server would give today. **The requester dials**: it is the side that has the other's hash, which obfuscates the first QUIC Initial; both sides punch, so the path opens either way |
 
 **Requester ID 0 means foreign, everywhere.** On a server that sets
@@ -1218,7 +1219,11 @@ target's hash in the `0xA7` and obfuscates its first datagram with it (an
 obfuscated uTP dial opens with a key frame the target answers without knowing
 the requester), so a side that requires the layer only needs the other side
 to support it; the requester's setting is the crypt byte of its `0xA6`, none
-meaning none. A Lugdunum-only target dials the requester itself without its
+meaning none. When the requester includes its 16-byte user hash in `0xA6`,
+an extension target receives that hash under the same crypt rule as a
+same-server forward (both support it and one asks for it), allowing the target
+to obfuscate its punches towards the requester even when both require
+obfuscation (issue #68). A Lugdunum-only target dials the requester itself without its
 hash, so there nothing is sent when one side requires the layer (since
 0.9.87; before, that rule held for every target). Every other case gets no answer at all: an unknown, HighID, gone or
 incapable target, a plain request, a limit reached. So the path is no oracle
