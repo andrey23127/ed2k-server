@@ -470,10 +470,12 @@ pub fn build_server_ident(cfg: &Config, state: &ServerState, client: &ClientHand
     // SERVERIDENT to the one it sent before this release. An unknown tag is
     // skipped by every client, but an EMPTY or zero-filled one would be read
     // as an address.
+    let mut advertised_ipv6 = false;
     if live.network.ipv6_publish_sources {
         if let Ok(a) = live.network.this_ip6.trim().parse::<std::net::Ipv6Addr>() {
             if is_publishable_ipv6(a) {
                 tags.push(Tag::byte(ST_IPV6, TagValue::Hash16(a.octets())));
+                advertised_ipv6 = true;
             }
         }
 
@@ -514,6 +516,9 @@ pub fn build_server_ident(cfg: &Config, state: &ServerState, client: &ClientHand
     if let Some(t) = state.natt_token.get(&client.user_hash) {
         tags.push(Tag::byte(ST_NATT_TOKEN, TagValue::Hash16(*t)));
         tags.push(Tag::byte(ST_NATT_PROOF, TagValue::U32(crate::server::natt_proof::VERSION)));
+        if live.network.ipv6_enabled && advertised_ipv6 {
+            tags.push(Tag::byte(ST_NATT_IPV6, TagValue::U8(NATT_IPV6_KEEPALIVE)));
+        }
     }
     // OFFERFILES v1 (issue #19): all three or none, string-named so a
     // client that does not know them skips them. A legacy session (v1 off,
@@ -566,6 +571,15 @@ pub(crate) const ST_NATT_TOKEN: u8 = 0xAC;
 /// instead of the token (issue #40). Free in eMule, eMuleQt, aMule and
 /// eNode-go.
 pub(crate) const ST_NATT_PROOF: u8 = 0xA9;
+/// `ST_NATT_IPV6` — u8 feature bits for IPv6 NAT-T keepalives and 54-byte
+/// `0x61` hole-punch info (issue #69). Kept separate from `ST_NATT_PROOF`
+/// (`0xA9`) because deployed aMule and eMuleQt check `ST_NATT_PROOF == 1`
+/// with exact equality.
+pub(crate) const ST_NATT_IPV6: u8 = 0xA7;
+/// `ST_NATT_IPV6` bit 0: server accepts IPv6 proof `0x9F` into a separate
+/// IPv6 slot and appends `<peer_ip6 16><peer_udp6 2 LE>` at offset 36 of
+/// `0x61` when both sides have a fresh IPv6 slot.
+pub(crate) const NATT_IPV6_KEEPALIVE: u8 = 0x01;
 /// `ST_IPV6_CALLBACK` — u8 feature bits of the IPv6 server callback (issue
 /// #62); bit 0 (`IPV6CB_CALLBACK`) says the server takes `0x64` and `0x65` and
 /// sends `0x26`. A basic-type tag, so a parser that does not know it skips it.
@@ -2512,5 +2526,70 @@ mod highid_observe_tests {
             o.mark(LOCAL, 1, h0, ttl),
             "renewing an existing mark still works"
         );
+    }
+
+    #[test]
+    fn st_natt_ipv6_tag_only_when_token_and_ipv6_enabled() {
+        use crate::proto::tags::read_tag_list;
+        let mut cfg = crate::config::Config::minimal_test_config();
+        cfg.server.this_ip = "85.17.116.222".to_string();
+        cfg.network.ipv6_enabled = true;
+        cfg.network.ipv6_publish_sources = true;
+        cfg.network.this_ip6 = "2001:db8::1".to_string();
+        let cfg = std::sync::Arc::new(cfg);
+        let state = ServerState::new(
+            std::sync::Arc::new(crate::filter::ContentFilter::new()),
+            std::sync::Arc::clone(&cfg),
+        );
+        let uh = [0x69u8; 16];
+        let _rx = state.register_test_client_at(
+            uh,
+            42,
+            false,
+            4672,
+            IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+        );
+        state.natt_token.insert(uh, [0xAA; 16]);
+        let client = state.clients.get(&uh).unwrap().clone();
+
+        let parse_tags = |ident: Frame| -> Vec<crate::proto::Tag> {
+            // hash(16) + ip(4) + port(2) + tag_count(4)
+            let count = u32::from_le_bytes(ident.payload[22..26].try_into().unwrap());
+            let mut cur = &ident.payload[26..];
+            read_tag_list(&mut cur, count)
+        };
+
+        // Offered: ST_NATT_PROOF stays 1, and ST_NATT_IPV6 is 1.
+        let tags = parse_tags(build_server_ident(&cfg, &state, &client));
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_NATT_PROOF)
+                && matches!(t.value, TagValue::U32(1))
+        }));
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_NATT_IPV6)
+                && matches!(t.value, TagValue::U8(NATT_IPV6_KEEPALIVE))
+        }));
+
+        // Not offered if ipv6_enabled is false.
+        let mut cfg_no_v6 = (**state.live_cfg.load()).clone();
+        cfg_no_v6.network.ipv6_enabled = false;
+        let cfg_no_v6 = std::sync::Arc::new(cfg_no_v6);
+        state.live_cfg.store(std::sync::Arc::clone(&cfg_no_v6));
+        let tags = parse_tags(build_server_ident(&cfg_no_v6, &state, &client));
+        assert!(tags.iter().all(|t| t.name.as_byte() != Some(ST_NATT_IPV6)));
+
+        // Not offered if this_ip6 is unpublishable/empty.
+        let mut cfg_bad_ip6 = (*cfg).clone();
+        cfg_bad_ip6.network.this_ip6 = "::1".to_string();
+        let cfg_bad_ip6 = std::sync::Arc::new(cfg_bad_ip6);
+        state.live_cfg.store(std::sync::Arc::clone(&cfg_bad_ip6));
+        let tags = parse_tags(build_server_ident(&cfg_bad_ip6, &state, &client));
+        assert!(tags.iter().all(|t| t.name.as_byte() != Some(ST_NATT_IPV6)));
+
+        // Not offered if session has no NAT-T token.
+        state.live_cfg.store(std::sync::Arc::clone(&cfg));
+        state.natt_token.remove(&uh);
+        let tags = parse_tags(build_server_ident(&cfg, &state, &client));
+        assert!(tags.iter().all(|t| t.name.as_byte() != Some(ST_NATT_IPV6)));
     }
 }

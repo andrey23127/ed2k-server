@@ -1074,10 +1074,7 @@ impl UdpServer {
                     // NAT-T analysis: what became of each 0x9F.
                     let mut kind = "natt_9f_unknown_hash";
                     let matched = if let Some(mut h) = self.state.clients.get_mut(&uh) {
-                        // The port is believed only from the session's own
-                        // address: a user hash is no secret, and a keepalive
-                        // from elsewhere would send the client's peers there.
-                        let same_ip = canon_ip(h.ip) == canon_ip(peer.ip());
+                        let peer_ip = canon_ip(peer.ip());
                         // Unless it proves the session's NAT-T token (issue
                         // #40, server::natt_proof, 36 bytes): the token went to
                         // this session alone, so the datagram is its own from
@@ -1101,78 +1098,115 @@ impl UdpServer {
                         }
                         let token_ok = matches!(proof, Some(crate::server::natt_proof::Verdict::Ok(_)));
                         let token_bad = proof.is_some() && !token_ok;
-                        // Issue #39: on a server offering the extension, once
-                        // a session has sent an obfuscated 0x9F its plain
-                        // ones are ignored. Only the server key makes one,
-                        // so a forged plain datagram cannot move its port.
-                        let sent_obfuscated = self
-                            .state
-                            .natt_keepalive_seen
-                            .get(&uh)
-                            .is_some_and(|o| *o);
-                        let plain_refused = obf.is_none()
-                            && sent_obfuscated
-                            && !token_ok
-                            && crate::server::holepunch::extension_enabled(&self.state.live_cfg.load());
-                        if plain_refused {
-                            *self
-                                .state
-                                .block_stats
-                                .entry("natt_keepalive_plain_ignored".to_string())
-                                .or_insert(0) += 1;
+                        match peer_ip {
+                            std::net::IpAddr::V6(v6) => {
+                                // Issue #69: IPv6 0x9F is accepted only in proof
+                                // form, shares the monotonic counter with IPv4,
+                                // populates the separate `natt_udp6` slot, and
+                                // never touches IPv4 NAT-T slots or IPv4 ext waiters.
+                                kind = if let Some(v) = proof.filter(|_| token_bad) {
+                                    if v == crate::server::natt_proof::Verdict::Replay {
+                                        "natt_9f_proof_replay"
+                                    } else {
+                                        "natt_9f_proof_bad"
+                                    }
+                                } else if token_ok {
+                                    "natt_9f_proof_v6"
+                                } else {
+                                    "natt_9f_v6_no_proof"
+                                };
+                                if let Some(crate::server::natt_proof::Verdict::Ok(n)) = proof {
+                                    self.state.natt_proof_counter.insert(uh, n);
+                                    crate::server::holepunch::count(&self.state, "natt_9f_proof");
+                                    if peer.port() != 0 {
+                                        self.state.natt_udp6.insert(
+                                            uh,
+                                            (v6, peer.port(), std::time::Instant::now()),
+                                        );
+                                    }
+                                    h.touch_activity();
+                                }
+                                false
+                            }
+                            std::net::IpAddr::V4(_) => {
+                                // The port is believed only from the session's own
+                                // address: a user hash is no secret, and a keepalive
+                                // from elsewhere would send the client's peers there.
+                                let same_ip = canon_ip(h.ip) == peer_ip;
+                                // Issue #39: on a server offering the extension, once
+                                // a session has sent an obfuscated 0x9F its plain
+                                // ones are ignored. Only the server key makes one,
+                                // so a forged plain datagram cannot move its port.
+                                let sent_obfuscated = self
+                                    .state
+                                    .natt_keepalive_seen
+                                    .get(&uh)
+                                    .is_some_and(|o| *o);
+                                let plain_refused = obf.is_none()
+                                    && sent_obfuscated
+                                    && !token_ok
+                                    && crate::server::holepunch::extension_enabled(&self.state.live_cfg.load());
+                                if plain_refused {
+                                    *self
+                                        .state
+                                        .block_stats
+                                        .entry("natt_keepalive_plain_ignored".to_string())
+                                        .or_insert(0) += 1;
+                                }
+                                // Accepted from the session's own address, or with
+                                // the token's proof from any.
+                                let accepted = !token_bad && (same_ip || token_ok);
+                                kind = if let Some(v) = proof.filter(|_| token_bad) {
+                                    if v == crate::server::natt_proof::Verdict::Replay {
+                                        "natt_9f_proof_replay"
+                                    } else {
+                                        "natt_9f_proof_bad"
+                                    }
+                                } else if proof.is_some() && !same_ip {
+                                    "natt_9f_proof_other_ip"
+                                } else if !same_ip {
+                                    "natt_9f_wrong_ip"
+                                } else if plain_refused {
+                                    "natt_9f_plain_ignored"
+                                } else if obf.is_some() {
+                                    "natt_9f_obfuscated"
+                                } else {
+                                    "natt_9f_plain"
+                                };
+                                if accepted && !plain_refused {
+                                    if let Some(crate::server::natt_proof::Verdict::Ok(n)) = proof {
+                                        self.state.natt_proof_counter.insert(uh, n);
+                                        crate::server::holepunch::count(&self.state, "natt_9f_proof");
+                                    }
+                                    // Where peers must punch to: the proven address
+                                    // when it is not the session's (issue #40).
+                                    if same_ip {
+                                        self.state.natt_udp_ip.remove(&uh);
+                                    } else {
+                                        self.state.natt_udp_ip.insert(uh, peer_ip);
+                                    }
+                                    // Issue #37: kept per client. The login port
+                                    // (`udp_port`, 0xF9) stays as announced; it is
+                                    // filled from here only if the client sent none,
+                                    // which makes it a hole-punch target.
+                                    if h.udp_port == 0 {
+                                        h.udp_port = peer.port();
+                                    }
+                                    self.state
+                                        .natt_udp_ports
+                                        .insert(uh, (peer.port(), std::time::Instant::now()));
+                                    self.state
+                                        .natt_keepalive_seen
+                                        .insert(uh, sent_obfuscated || obf.is_some());
+                                    // Count this UDP keepalive as client activity only
+                                    // when it is accepted for this session: a forged,
+                                    // wrong-IP, replayed or refused keepalive must not
+                                    // keep an idle session's timer alive.
+                                    h.touch_activity();
+                                }
+                                accepted && !plain_refused
+                            }
                         }
-                        // Accepted from the session's own address, or with
-                        // the token's proof from any.
-                        let accepted = !token_bad && (same_ip || token_ok);
-                        kind = if let Some(v) = proof.filter(|_| token_bad) {
-                            if v == crate::server::natt_proof::Verdict::Replay {
-                                "natt_9f_proof_replay"
-                            } else {
-                                "natt_9f_proof_bad"
-                            }
-                        } else if proof.is_some() && !same_ip {
-                            "natt_9f_proof_other_ip"
-                        } else if !same_ip {
-                            "natt_9f_wrong_ip"
-                        } else if plain_refused {
-                            "natt_9f_plain_ignored"
-                        } else if obf.is_some() {
-                            "natt_9f_obfuscated"
-                        } else {
-                            "natt_9f_plain"
-                        };
-                        if accepted && !plain_refused {
-                            if let Some(crate::server::natt_proof::Verdict::Ok(n)) = proof {
-                                self.state.natt_proof_counter.insert(uh, n);
-                                crate::server::holepunch::count(&self.state, "natt_9f_proof");
-                            }
-                            // Where peers must punch to: the proven address
-                            // when it is not the session's (issue #40).
-                            if same_ip {
-                                self.state.natt_udp_ip.remove(&uh);
-                            } else {
-                                self.state.natt_udp_ip.insert(uh, canon_ip(peer.ip()));
-                            }
-                            // Issue #37: kept per client. The login port
-                            // (`udp_port`, 0xF9) stays as announced; it is
-                            // filled from here only if the client sent none,
-                            // which makes it a hole-punch target.
-                            if h.udp_port == 0 {
-                                h.udp_port = peer.port();
-                            }
-                            self.state
-                                .natt_udp_ports
-                                .insert(uh, (peer.port(), std::time::Instant::now()));
-                            self.state
-                                .natt_keepalive_seen
-                                .insert(uh, sent_obfuscated || obf.is_some());
-                            // Count this UDP keepalive as client activity only
-                            // when it is accepted for this session: a forged,
-                            // wrong-IP, replayed or refused keepalive must not
-                            // keep an idle session's timer alive.
-                            h.touch_activity();
-                        }
-                        accepted && !plain_refused
                     } else {
                         false
                     };
@@ -3427,6 +3461,114 @@ mod registration_tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             123
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ipv6_keepalive_proof_fills_separate_slot_with_shared_counter() {
+        use crate::server::natt_proof::mac;
+        let srv = tokio::task::spawn_blocking(server).await.unwrap();
+        let uh = [0x69u8; 16];
+        let token = [0x55u8; 16];
+        let v4_session = std::net::IpAddr::V4(std::net::Ipv4Addr::new(5, 6, 7, 8));
+        let _rx = srv.state.register_test_client_at(uh, 201, false, 0, v4_session);
+        srv.state.natt_token.insert(uh, token);
+        srv.state
+            .clients
+            .get(&uh)
+            .unwrap()
+            .last_activity_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+
+        let proof = |n: u32, m: [u8; 16]| {
+            let mut p = uh.to_vec();
+            p.extend_from_slice(&n.to_le_bytes());
+            p.extend_from_slice(&m);
+            p
+        };
+        let count = |k: &str| srv.state.block_stats.get(k).map_or(0, |v| *v);
+
+        let v6_ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42);
+        let v6_peer = SocketAddr::new(std::net::IpAddr::V6(v6_ip), 51234);
+
+        // Register a waiter simulating a pending IPv4 extension wake-up; an IPv6
+        // keepalive must NOT release it.
+        let (tx, mut rx_waiter) = tokio::sync::oneshot::channel::<()>();
+        srv.state.natt_keepalive_waiters.entry(uh).or_default().push(tx);
+
+        // Non-proof IPv6 0x9F (16-byte hash and 32-byte legacy token form) must be ignored.
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, v6_peer, None).await.unwrap();
+        assert_eq!(count("natt_9f_v6_no_proof"), 1);
+        let mut legacy_tok = uh.to_vec();
+        legacy_tok.extend_from_slice(&token);
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &legacy_tok, v6_peer, None).await.unwrap();
+        assert_eq!(count("natt_9f_token_form_ignored"), 1);
+        assert_eq!(count("natt_9f_v6_no_proof"), 2);
+        assert!(srv.state.natt_udp6.get(&uh).is_none());
+
+        // Bad MAC IPv6 proof is rejected.
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(1, [0; 16]), v6_peer, None).await.unwrap();
+        assert_eq!(count("natt_9f_proof_bad"), 1);
+        assert!(srv.state.natt_udp6.get(&uh).is_none());
+
+        // Seed IPv4 NAT-T counter = 2 via IPv4 proof from another IP.
+        let v4_other: SocketAddr = "9.9.9.9:40001".parse().unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), v4_other, None)
+            .await
+            .unwrap();
+        assert_eq!(count("natt_9f_proof"), 1);
+        assert_eq!(srv.state.natt_udp_ip.get(&uh).map(|a| *a), Some(v4_other.ip()));
+        assert_eq!(srv.state.natt_udp_ports.get(&uh).map(|e| e.0), Some(40001));
+        // Clear waiter triggered by the IPv4 proof, and re-arm a waiter for the IPv6 proof test.
+        let (tx2, mut rx_waiter2) = tokio::sync::oneshot::channel::<()>();
+        srv.state.natt_keepalive_waiters.entry(uh).or_default().push(tx2);
+        let _ = rx_waiter.try_recv();
+
+        // Replaying IPv4 counter 2 over IPv6 must fail as replay.
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), v6_peer, None)
+            .await
+            .unwrap();
+        assert_eq!(count("natt_9f_proof_replay"), 1);
+        assert!(srv.state.natt_udp6.get(&uh).is_none());
+
+        // Counter 3 over IPv6 is accepted into `natt_udp6` without mutating any IPv4 field
+        // or releasing the IPv4 keepalive waiter.
+        srv.state
+            .clients
+            .get(&uh)
+            .unwrap()
+            .last_activity_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), v6_peer, None)
+            .await
+            .unwrap();
+        assert_eq!(count("natt_9f_proof"), 2);
+        assert_eq!(count("natt_9f_proof_v6"), 1);
+        assert_eq!(srv.state.natt_proof_counter.get(&uh).map(|c| *c), Some(3));
+        assert_eq!(
+            srv.state.natt_udp6.get(&uh).map(|e| (e.0, e.1)),
+            Some((v6_ip, 51234))
+        );
+        // IPv4 NAT-T slots, login udp_port, natt_keepalive_seen, and waiter stayed intact.
+        assert_eq!(srv.state.natt_udp_ip.get(&uh).map(|a| *a), Some(v4_other.ip()));
+        assert_eq!(srv.state.natt_udp_ports.get(&uh).map(|e| e.0), Some(40001));
+        assert!(srv.state.natt_keepalive_seen.get(&uh).is_some());
+        assert!(srv.state.natt_keepalive_waiters.contains_key(&uh));
+        assert!(rx_waiter2.try_recv().is_err());
+        assert_ne!(
+            srv.state
+                .clients
+                .get(&uh)
+                .unwrap()
+                .last_activity_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Replaying IPv6 counter 3 over IPv4 must be rejected by the shared counter.
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), v4_other, None)
+            .await
+            .unwrap();
+        assert_eq!(count("natt_9f_proof_replay"), 2);
     }
 }
 

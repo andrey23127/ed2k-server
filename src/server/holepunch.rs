@@ -125,6 +125,8 @@ pub(crate) fn observed_udp_port(state: &ServerState, user_hash: &[u8; 16], ip: I
 pub const INFO_LEN: usize = 4 + 2 + 2 + 16 + 1 + 4;
 /// The same with the peer's crypt setting, for a pair using the extension.
 pub const INFO_EXT_LEN: usize = INFO_LEN + 1;
+/// The same with own UDP endpoint (or 6 zero bytes) + peer's IPv6 UDP endpoint (issue #69).
+pub const INFO_V6_LEN: usize = INFO_EXT_LEN + 6 + 18;
 
 /// How long an extension coordination waits for the target's 0x9F.
 pub const EXT_WAIT: Duration = Duration::from_secs(3);
@@ -264,16 +266,19 @@ pub fn handle_holepunch_request(
         return Some(FAIL_TARGET_IS_HIGHID);
     }
 
-    // Both ends need an IPv4 the other can be told (an IPv6-only session has
-    // a LowID too, being unreachable on IPv4).
-    if session_v4(requester_ip).is_none() || session_v4(t_ip).is_none() {
+    // Both ends normally need an IPv4 the other can be told (an IPv6-only
+    // session has a LowID too, being unreachable on IPv4), unless both sides
+    // have a fresh IPv6 UDP slot (issue #69).
+    let pair_v6 = observed_udp6(state, requester_user_hash).zip(observed_udp6(state, &t_hash));
+    if pair_v6.is_none() && (session_v4(requester_ip).is_none() || session_v4(t_ip).is_none()) {
         send_fail(state, requester_user_hash, target_id, FAIL_NO_IPV4);
         return Some(FAIL_NO_IPV4);
     }
 
     // The target must have announced a UDP port (i.e. it is also a modified
-    // client). A stock LowID client cannot participate as a target.
-    if t_udp == 0 {
+    // client), unless both sides have a fresh IPv6 UDP endpoint. A stock LowID
+    // client cannot participate as a target.
+    if pair_v6.is_none() && t_udp == 0 {
         debug!(
             target_id,
             "holepunch: target has no known UDP port (stock client?)"
@@ -315,6 +320,9 @@ pub fn handle_holepunch_request(
     // it in its last accepted 0x9F (issue #40), when there is one: a client
     // whose UDP leaves from another public IPv4 than its TCP keys its
     // client UDP obfuscation toward the peer with that address.
+    // When both sides also have a fresh IPv6 UDP endpoint (issue #69), append
+    // `<peer_ip6 16><peer_udp6 2 LE>` at offset 36 (padding `own_*` with zeros
+    // if absent so offset 36 never moves).
     let to_requester = build_info(
         t_ip,
         t_tcp,
@@ -324,6 +332,7 @@ pub fn handle_holepunch_request(
         target_id,
         crypt_of_target,
         own_udp_endpoint(state, requester_user_hash, requester_ip),
+        pair_v6.map(|(_, tv6)| tv6),
     );
     let to_target = build_info(
         requester_ip,
@@ -334,7 +343,11 @@ pub fn handle_holepunch_request(
         requester_id,
         crypt_of_requester,
         own_udp_endpoint(state, &t_hash, t_ip),
+        pair_v6.map(|(rv6, _)| rv6),
     );
+    if pair_v6.is_some() {
+        count(state, "holepunch_v6_info");
+    }
 
     // Both lookups below take fresh short-lived guards (the earlier target guard
     // was already dropped above), so there is no cross-shard deadlock.
@@ -842,8 +855,22 @@ pub(crate) fn own_udp_endpoint(state: &ServerState, user_hash: &[u8; 16], natt_i
     Some((session_v4(natt_ip)?, port))
 }
 
+/// Fresh IPv6 UDP endpoint observed from an accepted IPv6 proof `0x9F`
+/// keepalive (issue #69).
+pub(crate) fn observed_udp6(
+    state: &ServerState,
+    user_hash: &[u8; 16],
+) -> Option<(std::net::Ipv6Addr, u16)> {
+    let (ip6, port, seen) = *state.natt_udp6.get(user_hash)?;
+    if port == 0 || seen.elapsed() >= OBSERVED_UDP_FRESH {
+        return None;
+    }
+    Some((ip6, port))
+}
+
 /// OP_LOWID_HOLEPUNCH_INFO payload, 30 bytes (29 + peer_crypt), 36 with the
-/// recipient's own UDP endpoint appended (issue #40):
+/// recipient's own UDP endpoint appended (issue #40), or 54 with both sides'
+/// IPv6 UDP endpoint (issue #69):
 ///   peer_ip(4 LE) + peer_tcp_port(2 LE) + peer_udp_port(2 LE)
 ///   + peer_user_hash(16) + role(1) + peer_id(4 LE)
 /// `peer_id` (issue #38) is the server ID of the peer described; a client
@@ -852,6 +879,8 @@ pub(crate) fn own_udp_endpoint(state: &ServerState, user_hash: &[u8; 16], natt_i
 /// `(CT_SERVER_FLAGS >> 9) & 7` (support, request, require), as in 0x37.
 /// Then, when the server has it, 36: + own_ip(4, as peer_ip) + own_udp_port
 /// (2 LE), the recipient's own UDP endpoint from its last accepted 0x9F.
+/// When both sides have a fresh IPv6 UDP slot, `own_*` is padded with 6 zeros
+/// if absent and `<peer_ip6 16><peer_udp6 2 LE>` follows at offset 36 (54 B).
 #[allow(clippy::too_many_arguments)]
 fn build_info(
     ip: IpAddr,
@@ -862,8 +891,13 @@ fn build_info(
     peer_id: u32,
     peer_crypt: Option<u8>,
     own: Option<(Ipv4Addr, u16)>,
+    peer_v6: Option<(std::net::Ipv6Addr, u16)>,
 ) -> Frame {
-    let mut p = BytesMut::with_capacity(INFO_EXT_LEN);
+    let mut p = BytesMut::with_capacity(if peer_v6.is_some() {
+        INFO_V6_LEN
+    } else {
+        INFO_EXT_LEN + 6
+    });
     match ip {
         // eD2k stores IPv4 as a u32; writing the octets in order is equivalent
         // to u32::from_le_bytes(octets) written little-endian.
@@ -880,6 +914,15 @@ fn build_info(
         if let Some((own_ip, own_port)) = own {
             p.put_u32_le(u32::from_le_bytes(own_ip.octets()));
             p.put_u16_le(own_port);
+        } else if peer_v6.is_some() {
+            // Pad own endpoint with zeros when no fresh IPv4 0x9F was received
+            // so <peer_ip6 16><peer_udp6 2 LE> stays at offset 36 (issue #69).
+            p.put_u32_le(0);
+            p.put_u16_le(0);
+        }
+        if let Some((ip6, udp6)) = peer_v6 {
+            p.put_slice(&ip6.octets());
+            p.put_u16_le(udp6);
         }
     }
     Frame::new(OP_LOWID_HOLEPUNCH_INFO, p.to_vec())
@@ -1070,7 +1113,7 @@ mod tests {
     #[test]
     fn info_payload_format() {
         let hash = [7u8; 16];
-        let frame = build_info(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4662, 4672, &hash, 0, 0x0102_0304, None, None);
+        let frame = build_info(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4662, 4672, &hash, 0, 0x0102_0304, None, None, None);
         assert_eq!(frame.opcode, OP_LOWID_HOLEPUNCH_INFO);
         assert_eq!(frame.payload.len(), 29);
         assert_eq!(&frame.payload[0..4], &[1, 2, 3, 4]); // ip
@@ -1081,7 +1124,7 @@ mod tests {
         assert_eq!(&frame.payload[25..29], &[4, 3, 2, 1]); // peer id LE
         // With the crypt byte and the recipient's own endpoint (issue #40).
         let own = Some((Ipv4Addr::new(9, 8, 7, 6), 0x1234));
-        let frame = build_info(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4662, 4672, &hash, 0, 1, Some(3), own);
+        let frame = build_info(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4662, 4672, &hash, 0, 1, Some(3), own, None);
         assert_eq!(frame.payload.len(), 36);
         assert_eq!(frame.payload[29], 3);
         assert_eq!(&frame.payload[30..34], &[9, 8, 7, 6]);
@@ -1283,5 +1326,119 @@ mod tests {
             .observed_udp_ports
             .insert(Ipv4Addr::new(9, 9, 9, 10), (0, std::time::Instant::now()));
         assert_eq!(observed_udp_port(&state, &[0u8; 16], ip, 4672), 4672);
+    }
+
+    #[test]
+    fn info_payload_ipv6_format_and_zero_own_padding() {
+        let hash = [7u8; 16];
+        let ip6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0x99);
+        // With own IPv4 endpoint present.
+        let own = Some((Ipv4Addr::new(9, 8, 7, 6), 0x1234));
+        let frame = build_info(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            4662,
+            4672,
+            &hash,
+            0,
+            1,
+            Some(3),
+            own,
+            Some((ip6, 0x5678)),
+        );
+        assert_eq!(frame.payload.len(), INFO_V6_LEN);
+        assert_eq!(frame.payload[29], 3);
+        assert_eq!(&frame.payload[30..34], &[9, 8, 7, 6]);
+        assert_eq!(&frame.payload[34..36], &[0x34, 0x12]);
+        assert_eq!(&frame.payload[36..52], &ip6.octets());
+        assert_eq!(&frame.payload[52..54], &[0x78, 0x56]);
+
+        // With own = None: offset 30..36 is zero-padded so IPv6 stays at offset 36.
+        let frame = build_info(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            4662,
+            4672,
+            &hash,
+            1,
+            1,
+            Some(1),
+            None,
+            Some((ip6, 0x5678)),
+        );
+        assert_eq!(frame.payload.len(), INFO_V6_LEN);
+        assert_eq!(&frame.payload[30..36], &[0; 6]);
+        assert_eq!(&frame.payload[36..52], &ip6.octets());
+        assert_eq!(&frame.payload[52..54], &[0x78, 0x56]);
+    }
+
+    #[test]
+    fn holepunch_appends_ipv6_endpoint_when_both_have_fresh_v6_slots() {
+        let s = ServerState::for_test();
+        let a_hash = [0x61u8; 16];
+        let b_hash = [0x62u8; 16];
+        let a_v4 = IpAddr::V4(Ipv4Addr::new(5, 6, 7, 1));
+        let b_v4 = IpAddr::V4(Ipv4Addr::new(5, 6, 7, 2));
+        let mut rx_a = s.register_test_client_at(a_hash, 101, false, 4672, a_v4);
+        let mut rx_b = s.register_test_client_at(b_hash, 201, false, 4673, b_v4);
+        let now = std::time::Instant::now();
+        // Give A a fresh IPv4 0x9F, give B none; give BOTH a fresh IPv6 0x9F.
+        let a_ip6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1);
+        let b_ip6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 2);
+        s.natt_udp_ports.insert(a_hash, (40001, now));
+        s.natt_udp6.insert(a_hash, (a_ip6, 50001, now));
+        s.natt_udp6.insert(b_hash, (b_ip6, 50002, now));
+
+        assert_eq!(handle_holepunch_request(&s, &a_hash, 101, a_v4, 4662, 4672, 201), None);
+        let to_a = rx_a.try_recv().unwrap();
+        let to_b = rx_b.try_recv().unwrap();
+        assert_eq!(to_a.payload.len(), INFO_V6_LEN);
+        assert_eq!(&to_a.payload[30..34], &[5, 6, 7, 1]);
+        assert_eq!(&to_a.payload[34..36], &40001u16.to_le_bytes());
+        assert_eq!(&to_a.payload[36..52], &b_ip6.octets());
+        assert_eq!(&to_a.payload[52..54], &50002u16.to_le_bytes());
+
+        assert_eq!(to_b.payload.len(), INFO_V6_LEN);
+        assert_eq!(&to_b.payload[30..36], &[0; 6]);
+        assert_eq!(&to_b.payload[36..52], &a_ip6.octets());
+        assert_eq!(&to_b.payload[52..54], &50001u16.to_le_bytes());
+        assert_eq!(s.block_stats.get("holepunch_v6_info").map(|v| *v), Some(1));
+
+        // If one side's IPv6 slot becomes stale, both fall back to 36 / 30 bytes (no IPv6 appended).
+        let stale = now
+            .checked_sub(OBSERVED_UDP_FRESH + Duration::from_secs(1))
+            .unwrap();
+        s.natt_udp6.insert(b_hash, (b_ip6, 50002, stale));
+        assert_eq!(handle_holepunch_request(&s, &a_hash, 101, a_v4, 4662, 4672, 201), None);
+        assert_eq!(rx_a.try_recv().unwrap().payload.len(), 36);
+        assert_eq!(rx_b.try_recv().unwrap().payload.len(), 30);
+    }
+
+    #[test]
+    fn ipv6_only_pair_with_fresh_v6_slots_can_holepunch() {
+        let s = ServerState::for_test();
+        let a_hash = [0x71u8; 16];
+        let b_hash = [0x72u8; 16];
+        let a_ip6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 10);
+        let b_ip6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 4, 0, 0, 0, 0, 20);
+        let mut rx_a = s.register_test_client_at(a_hash, 103, false, 0, IpAddr::V6(a_ip6));
+        let mut rx_b = s.register_test_client_at(b_hash, 203, false, 0, IpAddr::V6(b_ip6));
+        let now = std::time::Instant::now();
+        s.natt_udp6.insert(a_hash, (a_ip6, 51001, now));
+        s.natt_udp6.insert(b_hash, (b_ip6, 51002, now));
+
+        assert_eq!(
+            handle_holepunch_request(&s, &a_hash, 103, IpAddr::V6(a_ip6), 4662, 0, 203),
+            None
+        );
+        let to_a = rx_a.try_recv().unwrap();
+        let to_b = rx_b.try_recv().unwrap();
+        assert_eq!(to_a.payload.len(), INFO_V6_LEN);
+        assert_eq!(&to_a.payload[0..4], &[0; 4]);
+        assert_eq!(&to_a.payload[30..36], &[0; 6]);
+        assert_eq!(&to_a.payload[36..52], &b_ip6.octets());
+        assert_eq!(&to_a.payload[52..54], &51002u16.to_le_bytes());
+
+        assert_eq!(to_b.payload.len(), INFO_V6_LEN);
+        assert_eq!(&to_b.payload[36..52], &a_ip6.octets());
+        assert_eq!(&to_b.payload[52..54], &51001u16.to_le_bytes());
     }
 }

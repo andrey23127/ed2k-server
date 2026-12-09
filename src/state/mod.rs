@@ -654,6 +654,11 @@ pub struct ServerState {
     /// session's own address (a carrier NAT that maps UDP elsewhere, or a
     /// session over IPv6). Handed to peers instead of the session address.
     pub natt_udp_ip: DashMap<UserHash, IpAddr>,
+    /// External IPv6 UDP endpoint observed from an accepted IPv6 proof `0x9F`
+    /// keepalive (issue #69): `(ipv6, port, seen)`. Kept separate from the
+    /// IPv4 slots (`natt_udp_ip`, `natt_udp_ports`) so an IPv6 keepalive never
+    /// moves or overwrites the IPv4 punch endpoint.
+    pub natt_udp6: DashMap<UserHash, (std::net::Ipv6Addr, u16, Instant)>,
     /// Each client's last Lugdunum NAT callback request (UDP 0xA6): its
     /// endpoint, the key to answer it with, and its request allowance
     /// (`server::lugdunum_natt`). Swept after `lugdunum_natt::SEEN_TTL`.
@@ -1756,6 +1761,7 @@ impl ServerState {
             natt_token: DashMap::new(),
             natt_proof_counter: DashMap::new(),
             natt_udp_ip: DashMap::new(),
+            natt_udp6: DashMap::new(),
             lugdunum_natt_seen: DashMap::new(),
             natt_keepalive_seen: DashMap::new(),
             natt_keepalive_waiters: DashMap::new(),
@@ -2577,6 +2583,7 @@ impl ServerState {
         misc += dm_slots(self.incoming_seed_challenges.capacity(), SOCKV4, 4);
         misc += dm_slots(self.observed_udp_ports.capacity(), IPV4, 2 + INSTANT);
         misc += dm_slots(self.natt_udp_ports.capacity(), UHASH, 2 + INSTANT);
+        misc += dm_slots(self.natt_udp6.capacity(), UHASH, 16 + 2 + INSTANT);
         misc += dm_slots(self.recent_client_ips.capacity(), IPV4, INSTANT);
         misc += dm_slots(self.verified_servers.capacity(), IPV4, INSTANT);
         misc += dm_slots(self.server_list_added_at.capacity(), IPV4, INSTANT);

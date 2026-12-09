@@ -1429,10 +1429,18 @@ async fn duplicate_login_resets_retired_lowid_and_stale_natt_udp_port() {
     let id1 = state.clients.get(&uh).unwrap().assigned_id;
     assert!(state.client_by_assigned_id(id1).is_some());
 
-    // Populate stale NAT-T UDP port and Lugdunum UDP freshness for session 1.
+    // Populate stale NAT-T UDP port (IPv4 and IPv6) and Lugdunum UDP freshness for session 1.
     state
         .natt_udp_ports
         .insert(uh, (40001, std::time::Instant::now()));
+    state.natt_udp6.insert(
+        uh,
+        (
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            50001,
+            std::time::Instant::now(),
+        ),
+    );
     let _ = ed2k_server::server::lugdunum_natt::handle_request(
         &state,
         &[id1.to_le_bytes(), id1.to_le_bytes()].concat(),
@@ -1454,11 +1462,12 @@ async fn duplicate_login_resets_retired_lowid_and_stale_natt_udp_port() {
     assert_ne!(id1, id2);
 
     // Immediately — before socket 1 closes — retired id1 must not resolve,
-    // stale natt_udp_ports is gone, and Lugdunum UDP delivery is invalidated.
+    // stale natt_udp_ports / natt_udp6 are gone, and Lugdunum UDP delivery is invalidated.
     assert!(state.client_by_assigned_id(id1).is_none());
     assert!(state.client_id_index.get(&id1).is_none());
     assert_eq!(state.client_by_assigned_id(id2).unwrap().assigned_id, id2);
     assert!(state.natt_udp_ports.get(&uh).is_none());
+    assert!(state.natt_udp6.get(&uh).is_none());
     assert_eq!(
         state.lugdunum_natt_seen.get(&uh).map(|s| s.udp_fresh),
         Some(false)

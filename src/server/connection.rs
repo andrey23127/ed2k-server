@@ -727,6 +727,7 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
         state.natt_token.remove(&c.user_hash);
         state.natt_proof_counter.remove(&c.user_hash);
         state.natt_udp_ip.remove(&c.user_hash);
+        state.natt_udp6.remove(&c.user_hash);
         state.ext_timed_out.remove(&c.user_hash);
         state.natt_keepalive_waiters.remove(&c.user_hash);
         crate::server::lugdunum_natt::clear_endpoint(state, &c.user_hash);
@@ -1030,6 +1031,7 @@ async fn dispatch(
             state.natt_udp_ports.remove(&new_client.user_hash);
             state.natt_keepalive_seen.remove(&new_client.user_hash);
             state.natt_udp_ip.remove(&new_client.user_hash);
+            state.natt_udp6.remove(&new_client.user_hash);
             state.natt_proof_counter.remove(&new_client.user_hash);
             state.ext_timed_out.remove(&new_client.user_hash);
             state.natt_keepalive_waiters.remove(&new_client.user_hash);

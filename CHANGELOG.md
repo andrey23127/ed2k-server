@@ -4,6 +4,23 @@ Earlier releases are described in their release commit messages.
 
 ## 0.9.91
 
+### LowID hole punch over IPv6 (issue #69)
+
+- **Separate IPv6 NAT-T slot (`natt_udp6`):** Proof-form `0x9F`
+  (`OP_SERVER_NATT_KEEPALIVE`) over IPv6 (`natt_9f_proof_v6`) shares the
+  per-session monotonic counter with IPv4 and records the client's external
+  IPv6 UDP endpoint `(ipv6, port, Instant)` separately in `natt_udp6` without
+  overwriting `natt_udp_ip` or `natt_udp_ports` (cleared on logout, duplicate
+  login, and the 30-min cleanup sweep).
+- **54-byte `OP_LOWID_HOLEPUNCH_INFO` (`0x61`):** When both peers have a fresh
+  IPv6 slot, `0x61` appends `<peer_ip6 16><peer_udp6 2 LE>` at offset 36 (54
+  bytes total, zero-padding bytes `30..36` when `own_ip`/`own_udp` is absent),
+  allowing dual-stack and IPv6-only LowID pairs to hole-punch over IPv6.
+- **`ST_NATT_IPV6` (`0xA7`) announcement:** Announced as bit `0x01` in
+  `OP_SERVERIDENT` when the session has a NAT-T token and the server has IPv6
+  UDP active with a publishable `ST_IPV6`; `ST_NATT_PROOF` (`0xA9`) stays `1`
+  because deployed aMule and eMuleQt check `ST_NATT_PROOF == 1`.
+
 ### Cross-server NAT callback: forward requester user hash (issue #68)
 
 - **Optional requester hash on foreign `0xA6`:** `lugdunum_natt::handle_foreign`

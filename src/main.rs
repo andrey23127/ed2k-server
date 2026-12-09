@@ -1059,6 +1059,9 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
                 state_clean
                     .natt_udp_ports
                     .retain(|_, (_, ts)| ts.elapsed() < OBSERVED_PORT_TTL);
+                state_clean
+                    .natt_udp6
+                    .retain(|_, (_, _, ts)| ts.elapsed() < OBSERVED_PORT_TTL);
                 // Entries of sessions that ended without the normal logout
                 // path, and waiters whose coordination timed out.
                 state_clean

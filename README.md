@@ -1020,11 +1020,12 @@ else the port you announced (`0xF9`, or the one in your `0x60`).
 | Opcode | Value | Direction | Payload |
 |---|---|---|---|
 | `OP_LOWID_HOLEPUNCH_REQUEST` | `0x60` | client → server (TCP) | `<target_id 4><our_udp_port 2>` |
-| `OP_LOWID_HOLEPUNCH_INFO` | `0x61` | server → both (TCP) | `<peer_ip 4><tcp 2><udp 2><userhash 16><role 1><peer_id 4><peer_crypt 1>[<own_ip 4><own_udp 2>]` |
+| `OP_LOWID_HOLEPUNCH_INFO` | `0x61` | server → both (TCP) | `<peer_ip 4><tcp 2><udp 2><userhash 16><role 1><peer_id 4><peer_crypt 1>[<own_ip 4><own_udp 2>[<peer_ip6 16><peer_udp6 2>]]` |
 | `OP_LOWID_HOLEPUNCH_FAIL` | `0x62` | server → client (TCP) | `<target_id 4><reason 1>` |
 | `OP_SERVER_NATT_KEEPALIVE` | `0x9F` | client → server (UDP) | `<userhash 16>`, or the token's proof `<userhash 16><counter 4><mac 16>` |
 | `OP_SERVERIDENT` tag `ST_NATT_TOKEN` | `0xAC`, 16 bytes | server → client (TCP) | the session's NAT-T token (since 0.9.87) |
-| `OP_SERVERIDENT` tag `ST_NATT_PROOF` | `0xA9`, u32 = 1 | server → client (TCP) | `0x9F` may carry the token's proof (since 0.9.88) |
+| `OP_SERVERIDENT` tag `ST_NATT_PROOF` | `0xA9`, u32 = 1 | server → client (TCP) | `0x9F` may carry the token's proof (since 0.9.88; kept `1` because deployed clients check `== 1`) |
+| `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, u8 = `0x01` | server → client (TCP) | bit 0: IPv6 proof `0x9F` uses a separate IPv6 slot and feeds 54-byte `0x61` (issue #69) |
 | `OP_IDCHANGE` TCP flags bit | `0x20000` | server → client (TCP) | set when the server accepts `0x60` |
 
 To download from a LowID source **B**, send `0x60` with B's assigned id and your UDP
@@ -1053,7 +1054,23 @@ another one. A client whose UDP leaves from another public IPv4 than its TCP
 uses `own_ip` in the key of its client UDP obfuscation toward the peers it
 punches in that login (not as its public IP); a peer's own report of the
 address, where clients exchange one, replaces it for that peer. Without such
-a `0x9F` the frame stays 30 bytes. Read `own_*` only from 36 bytes or more.
+a `0x9F` (and without IPv6 endpoints below) the frame stays 30 bytes. Read
+`own_*` only from 36 bytes or more (treating all-zeros `own_*` as absent).
+
+**IPv6 UDP hole punch (issue #69).** When the server offers IPv6 on UDP
+(`network.ipv6_enabled` and a publishable `ST_IPV6` `0xAE`), `OP_SERVERIDENT`
+also carries `ST_NATT_IPV6` (`0xA7`, u8 bit `0x01`); `ST_NATT_PROOF` (`0xA9`)
+stays `1` for backward compatibility with deployed clients that check `== 1`.
+A client that sees `ST_NATT_IPV6` bit 0 may send the 36-byte proof-form `0x9F`
+to the server's `0xAE` address on UDP port `TCP + 4` from any IPv6 address,
+sharing the monotonic proof counter with IPv4 (`natt_9f_proof_v6`). An
+accepted IPv6 proof updates a separate IPv6 UDP slot (`natt_udp6`) and never
+moves `natt_udp_ip` or `natt_udp_ports`. When **both** sides of a `0x60` have
+a fresh IPv6 slot, `0x61` grows to 54 bytes by appending
+`<peer_ip6 16 (network order)><peer_udp6 2 LE>` at offset 36 (padding missing
+`own_ip`/`own_udp` at bytes 30–35 with zeros so offset 36 never moves), and
+even a pure IPv6-only pair can hole-punch without `0x62` reason 5. Both clients
+punch both IPv4 and IPv6 endpoints and dial QUIC on whichever answers first.
 **The NAT-T token and its proof (issue #40).** A `0x9F` is believed only from
 the session's own address, since a user hash is no secret. That leaves out a
 client whose carrier NAT or VPN sends its UDP out of another public IPv4 than
