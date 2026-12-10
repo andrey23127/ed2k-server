@@ -542,290 +542,355 @@ impl UdpServer {
                 }
 
                 // Obfuscated path.
-                let sender_ip_le = match peer.ip() {
-                    std::net::IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
-                    _ => {
-                        continue;
-                    } // eD2k is IPv4-only
-                };
-                let sender_v4 = match peer.ip() {
-                    std::net::IpAddr::V4(v4) => v4,
-                    _ => {
-                        continue;
-                    }
-                };
-
-                // Try multiple key+formula combinations to decode the packet.
-                // Seeds can use different obfuscation channels depending on
-                // which socket they're replying from.
                 //
-                // Formula A (derive_cipher): MD5(key || salt || 0x00) — our main s2s encode/decode
-                // Formula B (decode_with_obfbyte 0xa5): MD5(key || 0xa5 || salt) — obfpingport replies
-                // Formula B (decode_with_obfbyte 0x6b): MD5(key || 0x6b || salt) — portUDPobf
-                //
-                // Keys to try (in order):
-                //  1. our_sent_random_parts for every server at the sender's
-                //     address — what a seed uses after our OBF ping
-                //  2. seed_server_keys for every server at that address
-                //     (several servers can share one IP, each with its own key)
-                //  3. ip_obfuscate(our_seckey, sender_ip) — fallback for unknown senders
-                //
-                // OPTIMIZATION (v0.9.31): cache the (key, formula) tuple that
-                // last worked for this sender. Trying it first turns a typical
-                // 9-attempt decode into 1 attempt for legitimate peers, saving
-                // ~8 MD5+RC4 ops per packet on the hot path.
-
-                use crate::proto::server_obfuscation::{decode, decode_with_obfbyte, ip_obfuscate};
-
-                #[derive(Clone, Copy, PartialEq)]
-                enum Formula {
-                    Plain,
-                    ObfA5,
-                    Obf6B,
-                }
-                fn try_decode(data: &[u8], key: u32, f: Formula) -> Option<Vec<u8>> {
-                    let inner = match f {
-                        Formula::Plain => decode(data, key)?,
-                        Formula::ObfA5 => decode_with_obfbyte(data, key, 0xa5)?,
-                        Formula::Obf6B => decode_with_obfbyte(data, key, 0x6b)?,
-                    };
-                    if inner.len() >= 2 && inner[0] == PROTO_EDONKEY {
-                        Some(inner)
-                    } else {
-                        None
-                    }
-                }
-
-                // Keyed by the sender's address AND port: several servers can
-                // share one IP, each with its own key, and keyed by IP alone
-                // their packets kept evicting each other's entry, sending
-                // every one of them down the cold path.
-                let sender_sock = std::net::SocketAddrV4::new(sender_v4, peer.port());
-                let last = self.state.obf_decode_cache.get(&sender_sock).map(|e| (e.0, e.1));
-
-                // First: try the cached (key, formula) if any — covers 99% of legit packets.
-                let mut decoded_opt = last.and_then(|(k, f)| {
-                    let formula = match f {
-                        0 => Formula::Plain,
-                        1 => Formula::ObfA5,
-                        _ => Formula::Obf6B,
-                    };
-                    try_decode(data, k, formula)
-                });
-                if decoded_opt.is_some() {
-                    self.state
-                        .obf_decode_hits
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-
-                // Cold path: cache miss or stale entry — enumerate combinations.
-                if decoded_opt.is_none() {
-                    // Up to nine MD5+RC4 attempts: charged before they run.
-                    if !self
-                        .state
-                        .admission
-                        .udp_admit(peer.ip(), crate::admission::udp_cost::OBF_COLD)
-                    {
-                        continue;
-                    }
-                    let ip_obf_key = ip_obfuscate(&self.seckey, sender_ip_le);
-                    // Nearly every cold sender is a client, and a client
-                    // writes with this server's key for its IP in the 0x6B
-                    // direction: one attempt, before the scans of the peer
-                    // server tables below (which only servers need).
-                    if last != Some((ip_obf_key, 2)) {
-                        if let Some(inner) = try_decode(data, ip_obf_key, Formula::Obf6B) {
-                            decoded_opt = Some(inner);
-                            self.state.obf_decode_cache.insert(
-                                sender_sock,
-                                (ip_obf_key, 2, self.state.file_slab.now_secs()),
-                            );
-                        }
-                    }
-                }
-                // A sender whose key was found at a neighbouring address
-                // (note_undecodable, issue #40): behind a per-flow exit every
-                // datagram comes from a new port, so the per-socket cache
-                // above never hits; the key is kept per address instead.
-                if decoded_opt.is_none() {
-                    let rescued = self
-                        .state
-                        .rescued_obf_keys
-                        .get(&sender_v4)
-                        .filter(|e| e.1.elapsed() < std::time::Duration::from_secs(1800))
-                        .map(|e| e.0);
-                    if let Some(k) = rescued {
-                        if let Some(inner) = try_decode(data, k, Formula::Obf6B) {
-                            decoded_opt = Some(inner);
-                            self.state.obf_decode_cache.insert(
-                                sender_sock,
-                                (k, 2, self.state.file_slab.now_secs()),
-                            );
-                            crate::server::holepunch::count(&self.state, "udp_decoded_by_neighbour_key");
-                        }
-                    }
-                }
-                if decoded_opt.is_none() {
-                    let ip_obf_key = ip_obfuscate(&self.seckey, sender_ip_le);
-                    let mut keys_to_try: Vec<u32> = self
-                        .state
-                        .sent_random_parts_for_ip(sender_v4)
-                        .into_iter()
-                        .map(|(_, k)| k)
-                        .collect();
-                    keys_to_try.extend(
-                        self.state.seed_keys_for_ip(sender_v4).into_iter().map(|(_, k)| k),
-                    );
-                    keys_to_try.push(ip_obf_key);
-                    // A sender that is no server we know is a client, and a
-                    // client writes with 0x6B: try that first. The order used
-                    // to put it last, the ninth attempt for every client.
-                    let formulas = if keys_to_try.len() == 1 {
-                        [Formula::Obf6B, Formula::ObfA5, Formula::Plain]
-                    } else {
-                        [Formula::Plain, Formula::ObfA5, Formula::Obf6B]
-                    };
-                    'outer: for &k in &keys_to_try {
-                        for &f in &formulas {
-                            // Skip the combination we already tried as the cached one.
-                            if let Some((lk, lf)) = last {
-                                let fnum = match f {
-                                    Formula::Plain => 0u8,
-                                    Formula::ObfA5 => 1u8,
-                                    Formula::Obf6B => 2u8,
-                                };
-                                if lk == k && lf == fnum {
-                                    continue;
-                                }
-                            }
-                            if let Some(inner) = try_decode(data, k, f) {
-                                decoded_opt = Some(inner);
-                                // Remember what worked so the next packet hits the fast path.
-                                let fnum = match f {
-                                    Formula::Plain => 0u8,
-                                    Formula::ObfA5 => 1u8,
-                                    Formula::Obf6B => 2u8,
-                                };
-                                self.state.obf_decode_cache.insert(
-                                    sender_sock,
-                                    (k, fnum, self.state.file_slab.now_secs()),
-                                );
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-
-                if decoded_opt.is_some() && self.state.obf_decode_cache.get(&sender_sock).is_some_and(|e| Some((e.0, e.1)) != last) {
-                    self.state
-                        .obf_decode_cold
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                match decoded_opt {
-                    Some(inner) => {
-                        debug!(ip = %peer.ip(), "decoded obfuscated server-to-server UDP");
-                        // Remember HOW this datagram was obfuscated, so the reply can
-                        // be encoded the same way. A client that queries us over the
-                        // obfuscated channel cannot read a plaintext answer, and the
-                        // decode cache we just populated holds exactly the (key,
-                        // formula) pair needed to encode it back.
-                        obf_ctx = self.state.obf_decode_cache.get(&sender_sock).map(|e| (e.0, e.1));
-                        decoded_buf = inner;
-                        opcode = decoded_buf[1];
-                        payload = &decoded_buf[2..];
-                    }
-                    None => {
-                        // Could not decode. The most important case here is
-                        // an INBOUND OBF PING: a peer Lugdunum server sends
-                        // 4 bytes of random_part + up to 14 bytes of padding
-                        // to our TCP+12 (obfpingport). These bytes are NOT
-                        // obfuscated eD2k — they ARE the random_part itself,
-                        // delivered in cleartext. The peer expects us to
-                        // reply with an obfuscated 0x97 GLOBSERVSTATRES
-                        // encrypted using their random_part as the key.
-                        //
-                        // Without this reply, the peer never completes the
-                        // obfuscated round-trip with us and won't propagate
-                        // our IP in its 0xA1 responses to clients (this is
-                        // the verification step Lugdunum requires before a
-                        // peer "trusts" a new server for propagation).
-                        //
-                        // eMule clients send the same thing: their "crypt ping"
-                        // (ServerList.cpp, CServerList::ServerStats) is a
-                        // nonzero 4-byte challenge plus `rand() % 16` bytes of
-                        // padding, so 4..=19 bytes, to TCP+12, and the reply
-                        // is how eMule learns our UDP key. The range used to
-                        // end at 18, which left every ping with 15 bytes of
-                        // padding — one in sixteen — unanswered; eMule then
-                        // waits 20 s and falls back to a plain ping.
-                        //
-                        // Heuristic: short packet (4..=19 bytes), not a
-                        // plain eD2k frame (we're already in the obfuscated
-                        // branch), arriving on our obfpingport (TCP+12).
-                        // `on_obfping_port` was computed by the pre-flight above,
-                        // which is also what lets a 4..=9 byte frame reach here.
-                        let crypt_ping = on_obfping_port && is_crypt_ping(data);
-                        let mut rescued: Option<(Vec<u8>, u32)> = None;
-                        if crypt_ping {
+                // IPv6 (issue #69): clients requiring obfuscation derive their
+                // ServerKey from our seckey and their /64 prefix, and send
+                // with Formula::Obf6B (`0x6B`) — one key derivation + one
+                // decode attempt, with no cache or neighbour table scan. A
+                // short raw challenge on TCP+12 still answers via
+                // reply_to_obf_ping with the /64 ServerKey.
+                match canon_ip(peer.ip()) {
+                    std::net::IpAddr::V6(v6) => {
+                        if let Some((inner, key)) = try_decode_v6_obf(&self.seckey, data, v6) {
                             self.state
-                                .obf_crypt_pings
+                                .obf_decode_hits
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            self.state.note_crypt_ping_source(sender_v4);
-                        } else {
-                            self.state
-                                .obf_decode_failed
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            rescued = self.note_undecodable(peer, data, local_port);
-                        }
-                        // Obfuscated with the key of a neighbouring address
-                        // (see note_undecodable): a 0x9F, whose token is what
-                        // the handler trusts, or a global query, answered
-                        // with the same key. The key is cached for the
-                        // sender, so the rest of its flow decodes directly.
-                        if let Some((inner, key)) = rescued {
-                            self.state
-                                .obf_decode_cache
-                                .insert(sender_sock_of(peer), (key, 2, self.state.file_slab.now_secs()));
-                            self.state
-                                .rescued_obf_keys
-                                .insert(sender_v4, (key, std::time::Instant::now()));
+                            obf_ctx = Some((key, 2));
                             decoded_buf = inner;
                             opcode = decoded_buf[1];
                             payload = &decoded_buf[2..];
-                            if let Err(e) = self.dispatch(opcode, payload, peer, Some((key, 2))).await {
-                                debug!(ip = %peer.ip(), error = %e, "rescued datagram: handler error");
-                            }
-                            continue;
-                        }
-                        if crypt_ping {
-                            // Extract peer's random_part (first 4 bytes, LE).
+                        } else if on_obfping_port && is_crypt_ping(data) {
+                            self.state
+                                .obf_crypt_pings
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let random_part =
                                 u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                             if let Err(e) = self.reply_to_obf_ping(peer, random_part).await {
-                                debug!(ip = %peer.ip(), error = %e,
-                                       "failed to send OBF ping reply");
+                                debug!(
+                                    ip = %peer.ip(),
+                                    error = %e,
+                                    "failed to send OBF ping reply"
+                                );
                             } else {
                                 info!(
                                     ip = %peer.ip(),
                                     eph_port = peer.port(),
                                     random_part = format!("0x{:08x}", random_part),
-                                    "replied to inbound OBF ping with obfuscated 0x97"
+                                    "replied to inbound IPv6 OBF ping with obfuscated 0x97"
                                 );
                             }
                             continue;
+                        } else {
+                            self.state
+                                .obf_decode_failed
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    std::net::IpAddr::V4(sender_v4) => {
+                        let sender_ip_le = u32::from_le_bytes(sender_v4.octets());
+
+                        // Try multiple key+formula combinations to decode the packet.
+                        // Seeds can use different obfuscation channels depending on
+                        // which socket they're replying from.
+                        //
+                        // Formula A (derive_cipher): MD5(key || salt || 0x00) — our main s2s encode/decode
+                        // Formula B (decode_with_obfbyte 0xa5): MD5(key || 0xa5 || salt) — obfpingport replies
+                        // Formula B (decode_with_obfbyte 0x6b): MD5(key || 0x6b || salt) — portUDPobf
+                        //
+                        // Keys to try (in order):
+                        //  1. our_sent_random_parts for every server at the sender's
+                        //     address — what a seed uses after our OBF ping
+                        //  2. seed_server_keys for every server at that address
+                        //     (several servers can share one IP, each with its own key)
+                        //  3. ip_obfuscate(our_seckey, sender_ip) — fallback for unknown senders
+                        //
+                        // OPTIMIZATION (v0.9.31): cache the (key, formula) tuple that
+                        // last worked for this sender. Trying it first turns a typical
+                        // 9-attempt decode into 1 attempt for legitimate peers, saving
+                        // ~8 MD5+RC4 ops per packet on the hot path.
+
+                        use crate::proto::server_obfuscation::{
+                            decode, decode_with_obfbyte, ip_obfuscate,
+                        };
+
+                        #[derive(Clone, Copy, PartialEq)]
+                        enum Formula {
+                            Plain,
+                            ObfA5,
+                            Obf6B,
+                        }
+                        fn try_decode(data: &[u8], key: u32, f: Formula) -> Option<Vec<u8>> {
+                            let inner = match f {
+                                Formula::Plain => decode(data, key)?,
+                                Formula::ObfA5 => decode_with_obfbyte(data, key, 0xa5)?,
+                                Formula::Obf6B => decode_with_obfbyte(data, key, 0x6b)?,
+                            };
+                            if inner.len() >= 2 && inner[0] == PROTO_EDONKEY {
+                                Some(inner)
+                            } else {
+                                None
+                            }
                         }
 
-                        // Other undecodable: log if from a known seed,
-                        // otherwise silently drop.
-                        if self.state.is_gossiped_ip(sender_v4) {
-                            debug!(
-                                ip = %peer.ip(),
-                                pkt_len = data.len(),
-                                hex3 = format!("{:02x}{:02x}{:02x}", data[0], data[1], data.get(2).copied().unwrap_or(0)),
-                                "UDP: known seed sent undecodable obfuscated packet"
-                            );
+                        // Keyed by the sender's address AND port: several servers can
+                        // share one IP, each with its own key, and keyed by IP alone
+                        // their packets kept evicting each other's entry, sending
+                        // every one of them down the cold path.
+                        let sender_sock = std::net::SocketAddrV4::new(sender_v4, peer.port());
+                        let last = self
+                            .state
+                            .obf_decode_cache
+                            .get(&sender_sock)
+                            .map(|e| (e.0, e.1));
+
+                        // First: try the cached (key, formula) if any — covers 99% of legit packets.
+                        let mut decoded_opt = last.and_then(|(k, f)| {
+                            let formula = match f {
+                                0 => Formula::Plain,
+                                1 => Formula::ObfA5,
+                                _ => Formula::Obf6B,
+                            };
+                            try_decode(data, k, formula)
+                        });
+                        if decoded_opt.is_some() {
+                            self.state
+                                .obf_decode_hits
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        continue;
+
+                        // Cold path: cache miss or stale entry — enumerate combinations.
+                        if decoded_opt.is_none() {
+                            // Up to nine MD5+RC4 attempts: charged before they run.
+                            if !self
+                                .state
+                                .admission
+                                .udp_admit(peer.ip(), crate::admission::udp_cost::OBF_COLD)
+                            {
+                                continue;
+                            }
+                            let ip_obf_key = ip_obfuscate(&self.seckey, sender_ip_le);
+                            // Nearly every cold sender is a client, and a client
+                            // writes with this server's key for its IP in the 0x6B
+                            // direction: one attempt, before the scans of the peer
+                            // server tables below (which only servers need).
+                            if last != Some((ip_obf_key, 2)) {
+                                if let Some(inner) = try_decode(data, ip_obf_key, Formula::Obf6B) {
+                                    decoded_opt = Some(inner);
+                                    self.state.obf_decode_cache.insert(
+                                        sender_sock,
+                                        (ip_obf_key, 2, self.state.file_slab.now_secs()),
+                                    );
+                                }
+                            }
+                        }
+                        // A sender whose key was found at a neighbouring address
+                        // (note_undecodable, issue #40): behind a per-flow exit every
+                        // datagram comes from a new port, so the per-socket cache
+                        // above never hits; the key is kept per address instead.
+                        if decoded_opt.is_none() {
+                            let rescued = self
+                                .state
+                                .rescued_obf_keys
+                                .get(&sender_v4)
+                                .filter(|e| e.1.elapsed() < std::time::Duration::from_secs(1800))
+                                .map(|e| e.0);
+                            if let Some(k) = rescued {
+                                if let Some(inner) = try_decode(data, k, Formula::Obf6B) {
+                                    decoded_opt = Some(inner);
+                                    self.state.obf_decode_cache.insert(
+                                        sender_sock,
+                                        (k, 2, self.state.file_slab.now_secs()),
+                                    );
+                                    crate::server::holepunch::count(
+                                        &self.state,
+                                        "udp_decoded_by_neighbour_key",
+                                    );
+                                }
+                            }
+                        }
+                        if decoded_opt.is_none() {
+                            let ip_obf_key = ip_obfuscate(&self.seckey, sender_ip_le);
+                            let mut keys_to_try: Vec<u32> = self
+                                .state
+                                .sent_random_parts_for_ip(sender_v4)
+                                .into_iter()
+                                .map(|(_, k)| k)
+                                .collect();
+                            keys_to_try.extend(
+                                self.state
+                                    .seed_keys_for_ip(sender_v4)
+                                    .into_iter()
+                                    .map(|(_, k)| k),
+                            );
+                            keys_to_try.push(ip_obf_key);
+                            // A sender that is no server we know is a client, and a
+                            // client writes with 0x6B: try that first. The order used
+                            // to put it last, the ninth attempt for every client.
+                            let formulas = if keys_to_try.len() == 1 {
+                                [Formula::Obf6B, Formula::ObfA5, Formula::Plain]
+                            } else {
+                                [Formula::Plain, Formula::ObfA5, Formula::Obf6B]
+                            };
+                            'outer: for &k in &keys_to_try {
+                                for &f in &formulas {
+                                    // Skip the combination we already tried as the cached one.
+                                    if let Some((lk, lf)) = last {
+                                        let fnum = match f {
+                                            Formula::Plain => 0u8,
+                                            Formula::ObfA5 => 1u8,
+                                            Formula::Obf6B => 2u8,
+                                        };
+                                        if lk == k && lf == fnum {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(inner) = try_decode(data, k, f) {
+                                        decoded_opt = Some(inner);
+                                        // Remember what worked so the next packet hits the fast path.
+                                        let fnum = match f {
+                                            Formula::Plain => 0u8,
+                                            Formula::ObfA5 => 1u8,
+                                            Formula::Obf6B => 2u8,
+                                        };
+                                        self.state.obf_decode_cache.insert(
+                                            sender_sock,
+                                            (k, fnum, self.state.file_slab.now_secs()),
+                                        );
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+
+                        if decoded_opt.is_some()
+                            && self
+                                .state
+                                .obf_decode_cache
+                                .get(&sender_sock)
+                                .is_some_and(|e| Some((e.0, e.1)) != last)
+                        {
+                            self.state
+                                .obf_decode_cold
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        match decoded_opt {
+                            Some(inner) => {
+                                debug!(ip = %peer.ip(), "decoded obfuscated server-to-server UDP");
+                                // Remember HOW this datagram was obfuscated, so the reply can
+                                // be encoded the same way. A client that queries us over the
+                                // obfuscated channel cannot read a plaintext answer, and the
+                                // decode cache we just populated holds exactly the (key,
+                                // formula) pair needed to encode it back.
+                                obf_ctx = self
+                                    .state
+                                    .obf_decode_cache
+                                    .get(&sender_sock)
+                                    .map(|e| (e.0, e.1));
+                                decoded_buf = inner;
+                                opcode = decoded_buf[1];
+                                payload = &decoded_buf[2..];
+                            }
+                            None => {
+                                // Could not decode. The most important case here is
+                                // an INBOUND OBF PING: a peer Lugdunum server sends
+                                // 4 bytes of random_part + up to 14 bytes of padding
+                                // to our TCP+12 (obfpingport). These bytes are NOT
+                                // obfuscated eD2k — they ARE the random_part itself,
+                                // delivered in cleartext. The peer expects us to
+                                // reply with an obfuscated 0x97 GLOBSERVSTATRES
+                                // encrypted using their random_part as the key.
+                                //
+                                // Without this reply, the peer never completes the
+                                // obfuscated round-trip with us and won't propagate
+                                // our IP in its 0xA1 responses to clients (this is
+                                // the verification step Lugdunum requires before a
+                                // peer "trusts" a new server for propagation).
+                                //
+                                // eMule clients send the same thing: their "crypt ping"
+                                // (ServerList.cpp, CServerList::ServerStats) is a
+                                // nonzero 4-byte challenge plus `rand() % 16` bytes of
+                                // padding, so 4..=19 bytes, to TCP+12, and the reply
+                                // is how eMule learns our UDP key. The range used to
+                                // end at 18, which left every ping with 15 bytes of
+                                // padding — one in sixteen — unanswered; eMule then
+                                // waits 20 s and falls back to a plain ping.
+                                //
+                                // Heuristic: short packet (4..=19 bytes), not a
+                                // plain eD2k frame (we're already in the obfuscated
+                                // branch), arriving on our obfpingport (TCP+12).
+                                // `on_obfping_port` was computed by the pre-flight above,
+                                // which is also what lets a 4..=9 byte frame reach here.
+                                let crypt_ping = on_obfping_port && is_crypt_ping(data);
+                                let mut rescued: Option<(Vec<u8>, u32)> = None;
+                                if crypt_ping {
+                                    self.state
+                                        .obf_crypt_pings
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    self.state.note_crypt_ping_source(sender_v4);
+                                } else {
+                                    self.state
+                                        .obf_decode_failed
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    rescued = self.note_undecodable(peer, data, local_port);
+                                }
+                                // Obfuscated with the key of a neighbouring address
+                                // (see note_undecodable): a 0x9F, whose token is what
+                                // the handler trusts, or a global query, answered
+                                // with the same key. The key is cached for the
+                                // sender, so the rest of its flow decodes directly.
+                                if let Some((inner, key)) = rescued {
+                                    self.state.obf_decode_cache.insert(
+                                        sender_sock_of(peer),
+                                        (key, 2, self.state.file_slab.now_secs()),
+                                    );
+                                    self.state
+                                        .rescued_obf_keys
+                                        .insert(sender_v4, (key, std::time::Instant::now()));
+                                    decoded_buf = inner;
+                                    opcode = decoded_buf[1];
+                                    payload = &decoded_buf[2..];
+                                    if let Err(e) =
+                                        self.dispatch(opcode, payload, peer, Some((key, 2))).await
+                                    {
+                                        debug!(ip = %peer.ip(), error = %e, "rescued datagram: handler error");
+                                    }
+                                    continue;
+                                }
+                                if crypt_ping {
+                                    // Extract peer's random_part (first 4 bytes, LE).
+                                    let random_part = u32::from_le_bytes([
+                                        data[0], data[1], data[2], data[3],
+                                    ]);
+                                    if let Err(e) =
+                                        self.reply_to_obf_ping(peer, random_part).await
+                                    {
+                                        debug!(ip = %peer.ip(), error = %e,
+                                               "failed to send OBF ping reply");
+                                    } else {
+                                        info!(
+                                            ip = %peer.ip(),
+                                            eph_port = peer.port(),
+                                            random_part = format!("0x{:08x}", random_part),
+                                            "replied to inbound OBF ping with obfuscated 0x97"
+                                        );
+                                    }
+                                    continue;
+                                }
+
+                                // Other undecodable: log if from a known seed,
+                                // otherwise silently drop.
+                                if self.state.is_gossiped_ip(sender_v4) {
+                                    debug!(
+                                        ip = %peer.ip(),
+                                        pkt_len = data.len(),
+                                        hex3 = format!("{:02x}{:02x}{:02x}", data[0], data[1], data.get(2).copied().unwrap_or(0)),
+                                        "UDP: known seed sent undecodable obfuscated packet"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -1733,12 +1798,8 @@ impl UdpServer {
             // independent of the peer, and peers using it to encrypt their
             // replies produced packets we couldn't decrypt because our
             // decoder uses `IPObfuscate(our_seckey, peer_ip)`.
-            let peer_ip_le = match peer.ip() {
-                std::net::IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
-                _ => 0,
-            };
             let our_server_key =
-                crate::proto::server_obfuscation::ip_obfuscate(&self.seckey, peer_ip_le);
+                crate::proto::server_obfuscation::ip_obfuscate_addr(&self.seckey, peer.ip());
             out.put_u32_le(our_server_key);
 
             // Trailer: our own public IP (network byte order). Matches what
@@ -2060,12 +2121,8 @@ impl UdpServer {
         // long comment in handle_servstat. Peer will use this key to encrypt
         // obfuscated UDP back to our :4675; we decrypt by recomputing the
         // same value from sender's IP.
-        let peer_ip_le = match peer.ip() {
-            std::net::IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
-            _ => 0,
-        };
         let our_server_key =
-            crate::proto::server_obfuscation::ip_obfuscate(&self.seckey, peer_ip_le);
+            crate::proto::server_obfuscation::ip_obfuscate_addr(&self.seckey, peer.ip());
 
         let mut inner = BytesMut::new();
         inner.put_u8(PROTO_EDONKEY);
@@ -3020,6 +3077,22 @@ fn is_crypt_ping(data: &[u8]) -> bool {
     (4..=19).contains(&data.len()) && data[..4] != [0, 0, 0, 0]
 }
 
+/// Decode an obfuscated client-to-server datagram from an IPv6 sender (issue
+/// #69). Derives one `ServerKey` from `seckey` and the sender's `/64` prefix
+/// and tries `Formula::Obf6B` (`0x6B`) once.
+fn try_decode_v6_obf(
+    seckey: &[u8; 16],
+    data: &[u8],
+    v6: std::net::Ipv6Addr,
+) -> Option<(Vec<u8>, u32)> {
+    let key = crate::proto::server_obfuscation::ip_obfuscate_addr(
+        seckey,
+        std::net::IpAddr::V6(v6),
+    );
+    let inner = crate::proto::server_obfuscation::decode_with_obfbyte(data, key, 0x6b)?;
+    (inner.len() >= 2 && inner[0] == PROTO_EDONKEY).then_some((inner, key))
+}
+
 /// Send a UDP reply, obfuscated the way the request was. A free function so
 /// tasks spawned off the receive loop can answer too.
 pub(crate) async fn send_reply(
@@ -3569,6 +3642,158 @@ mod registration_tests {
             .await
             .unwrap();
         assert_eq!(count("natt_9f_proof_replay"), 2);
+    }
+
+    #[test]
+    fn ipv6_obf_0x6b_decodes_same_prefix64_and_rejects_other() {
+        use crate::proto::server_obfuscation::{encode_with_obfbyte, ip_obfuscate_addr};
+
+        let seckey = [0x3Cu8; 16];
+        let a: std::net::Ipv6Addr = "2001:db8:aaaa:bbbb::1".parse().unwrap();
+        let b: std::net::Ipv6Addr = "2001:db8:aaaa:bbbb:1111:2222:3333:4444".parse().unwrap();
+        let other: std::net::Ipv6Addr = "2001:db8:aaaa:bbbc::1".parse().unwrap();
+
+        let key = ip_obfuscate_addr(&seckey, std::net::IpAddr::V6(a));
+        let inner = vec![PROTO_EDONKEY, OP_SERVER_NATT_KEEPALIVE, 1, 2, 3, 4];
+        let wire_6b = encode_with_obfbyte(&inner, key, 777, 0x6b);
+        let wire_a5 = encode_with_obfbyte(&inner, key, 777, 0xa5);
+
+        let (decoded, got_key) =
+            try_decode_v6_obf(&seckey, &wire_6b, b).expect("same /64 must decode 0x6B");
+        assert_eq!(decoded, inner);
+        assert_eq!(got_key, key);
+        assert!(
+            try_decode_v6_obf(&seckey, &wire_6b, other).is_none(),
+            "different /64 must not decode"
+        );
+        assert!(
+            try_decode_v6_obf(&seckey, &wire_a5, a).is_none(),
+            "wrong obf byte 0xA5 must not decode as client 0x6B"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ipv6_crypt_ping_and_obfuscated_9f_end_to_end() {
+        use crate::proto::server_obfuscation::{
+            decode_with_obfbyte, encode_with_obfbyte, ip_obfuscate_addr,
+        };
+        use crate::server::natt_proof::mac;
+
+        let seckey = [0x5Au8; 16];
+        let ping_sock = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let ping_addr = ping_sock.local_addr().unwrap();
+        let obf_sock = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let obf_addr = obf_sock.local_addr().unwrap();
+        assert_ne!(ping_addr.port(), obf_addr.port());
+
+        let state = Arc::new(ServerState::for_test());
+        let mut cfg = (**state.live_cfg.load()).clone();
+        cfg.network.tcp_port = ping_addr.port().wrapping_sub(12);
+        let cfg = Arc::new(cfg);
+        state.live_cfg.store(Arc::clone(&cfg));
+
+        let uh = [0x7Au8; 16];
+        let token = [0x66u8; 16];
+        let _rx = state.register_test_client_at(uh, 303, false, 0, ping_addr.ip());
+        state.natt_token.insert(uh, token);
+
+        let ping_srv = UdpServer {
+            cfg: Arc::clone(&cfg),
+            state: Arc::clone(&state),
+            socket: ping_sock,
+            seckey,
+        };
+        let obf_srv = UdpServer {
+            cfg: Arc::clone(&cfg),
+            state: Arc::clone(&state),
+            socket: obf_sock,
+            seckey,
+        };
+        let h_ping = tokio::spawn(async move { ping_srv.run().await });
+        let h_obf = tokio::spawn(async move { obf_srv.run().await });
+
+        let client = UdpSocket::bind("[::1]:0").await.unwrap();
+        let client_port = client.local_addr().unwrap().port();
+
+        // 1. Raw crypt ping to IPv6 TCP+12 must yield an 0xA5-encrypted 0x97
+        // carrying portUDPobf and the /64 ServerKey.
+        let random_part: u32 = 0x1234_5678; // LE byte[0] = 0x78 != 0xE3
+        let mut ping_pkt = Vec::from(random_part.to_le_bytes());
+        ping_pkt.extend_from_slice(&[0xAA; 7]);
+        client.send_to(&ping_pkt, ping_addr).await.unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("crypt ping reply timeout")
+        .unwrap();
+        assert_eq!(from, ping_addr);
+        let inner = decode_with_obfbyte(&buf[..n], random_part, 0xa5)
+            .expect("reply must decrypt with random_part + 0xA5");
+        assert_eq!(inner[0], PROTO_EDONKEY);
+        assert_eq!(inner[1], OP_GLOB_SERVSTATRES);
+        // Payload: 8 * u32 (32B) + portUDPobf(2) + portTCPobf(2) + ServerKey(4) + our_ip(4)
+        let pl = &inner[2..];
+        assert_eq!(pl.len(), 44);
+        assert_eq!(u32::from_le_bytes(pl[0..4].try_into().unwrap()), random_part);
+        let announced_udp_obf = u16::from_le_bytes(pl[32..34].try_into().unwrap());
+        assert_eq!(announced_udp_obf, cfg.network.tcp_port.wrapping_add(14));
+        let server_key = u32::from_le_bytes(pl[36..40].try_into().unwrap());
+        let expected_key = ip_obfuscate_addr(&seckey, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        assert_eq!(server_key, expected_key);
+
+        // 2. Extended plain 0x96 (0x55AA marker) over IPv6 returns the same /64 ServerKey.
+        let stat_req = [PROTO_EDONKEY, 0x96, 0x01, 0x00, 0xAA, 0x55];
+        client.send_to(&stat_req, obf_addr).await.unwrap();
+        let (n2, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("servstat reply timeout")
+        .unwrap();
+        assert_eq!(&buf[..2], &[PROTO_EDONKEY, OP_GLOB_SERVSTATRES]);
+        assert_eq!(n2, 46);
+        assert_eq!(
+            u32::from_le_bytes(buf[38..42].try_into().unwrap()),
+            expected_key
+        );
+
+        // 3. Obfuscated (0x6B) 36-byte proof 0x9F to IPv6 TCP+14 records natt_udp6.
+        let mut inner_9f = vec![PROTO_EDONKEY, OP_SERVER_NATT_KEEPALIVE];
+        inner_9f.extend_from_slice(&uh);
+        inner_9f.extend_from_slice(&1u32.to_le_bytes());
+        inner_9f.extend_from_slice(&mac(&token, &uh, 1));
+        let wire_9f = encode_with_obfbyte(&inner_9f, server_key, 99, 0x6b);
+        client.send_to(&wire_9f, obf_addr).await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if state.natt_udp6.contains_key(&uh) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("natt_udp6 should be populated from obfuscated IPv6 0x9F");
+
+        assert_eq!(
+            state.natt_udp6.get(&uh).map(|e| (e.0, e.1)),
+            Some((std::net::Ipv6Addr::LOCALHOST, client_port))
+        );
+        assert_eq!(
+            state.block_stats.get("natt_9f_proof_v6").map_or(0, |v| *v),
+            1
+        );
+        assert!(state.obf_crypt_pings.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        assert!(state.obf_decode_hits.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+        h_ping.abort();
+        h_obf.abort();
     }
 }
 

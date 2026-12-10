@@ -59,9 +59,41 @@ const MAX_PAD: usize = 12;
 /// (i.e. `u32::from_le_bytes(ip.octets())`), matching how Lugdunum passes
 /// `sin_addr.s_addr` on a little-endian host.
 pub fn ip_obfuscate(seckey: &[u8; 16], peer_ip_le: u32) -> u32 {
+    ip_obfuscate_bytes(seckey, &peer_ip_le.to_le_bytes())
+}
+
+/// Compute `ServerKey` for an IPv6 sender keyed on its `/64` prefix (issue #69).
+///
+/// Hashes `seckey[0..16] || prefix64[0..8]` and applies the same XOR-fold and
+/// zero fallback (`0x5D78B234`) as [`ip_obfuscate`], so a host rotating
+/// interface identifiers within the same `/64` keeps its key.
+pub fn ip_obfuscate_v6(seckey: &[u8; 16], prefix64: [u8; 8]) -> u32 {
+    ip_obfuscate_bytes(seckey, &prefix64)
+}
+
+/// Compute `ServerKey` for either an IPv4 address (4 octets) or an IPv6
+/// address (its `/64` prefix), normalising IPv4-mapped IPv6 addresses to IPv4.
+pub fn ip_obfuscate_addr(seckey: &[u8; 16], ip: std::net::IpAddr) -> u32 {
+    match ip {
+        std::net::IpAddr::V4(v4) => ip_obfuscate(seckey, u32::from_le_bytes(v4.octets())),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                ip_obfuscate(seckey, u32::from_le_bytes(v4.octets()))
+            } else {
+                let oct = v6.octets();
+                let prefix64 = [
+                    oct[0], oct[1], oct[2], oct[3], oct[4], oct[5], oct[6], oct[7],
+                ];
+                ip_obfuscate_v6(seckey, prefix64)
+            }
+        }
+    }
+}
+
+fn ip_obfuscate_bytes(seckey: &[u8; 16], addr_bytes: &[u8]) -> u32 {
     let mut hasher = Md5::new();
     hasher.update(seckey);
-    hasher.update(peer_ip_le.to_le_bytes());
+    hasher.update(addr_bytes);
     let digest = hasher.finalize(); // 16 bytes
 
     // XOR the four little-endian 32-bit words of the digest together.
@@ -362,5 +394,36 @@ mod tests {
                 "seed {seed} should round-trip"
             );
         }
+    }
+
+    #[test]
+    fn ip_obfuscate_v6_keys_on_prefix64() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let seckey = [0xABu8; 16];
+        let a: Ipv6Addr = "2001:db8:1234:5678::1".parse().unwrap();
+        let b: Ipv6Addr = "2001:db8:1234:5678:dead:beef:cafe:babe".parse().unwrap();
+        let other_prefix: Ipv6Addr = "2001:db8:1234:5679::1".parse().unwrap();
+
+        let ka = ip_obfuscate_addr(&seckey, IpAddr::V6(a));
+        let kb = ip_obfuscate_addr(&seckey, IpAddr::V6(b));
+        let ko = ip_obfuscate_addr(&seckey, IpAddr::V6(other_prefix));
+
+        assert_ne!(ka, 0, "v6 key must never be zero");
+        assert_eq!(ka, kb, "same /64 prefix must share key");
+        assert_ne!(ka, ko, "different /64 prefix must yield a different key");
+        assert_eq!(
+            ka,
+            ip_obfuscate_v6(&seckey, [0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78])
+        );
+        assert_ne!(ka, ip_obfuscate_addr(&[0xCDu8; 16], IpAddr::V6(a)));
+
+        let v4 = Ipv4Addr::new(171, 25, 158, 106);
+        let v4_key = ip_obfuscate(&seckey, u32::from_le_bytes(v4.octets()));
+        assert_eq!(ip_obfuscate_addr(&seckey, IpAddr::V4(v4)), v4_key);
+        assert_eq!(
+            ip_obfuscate_addr(&seckey, IpAddr::V6(v4.to_ipv6_mapped())),
+            v4_key
+        );
     }
 }

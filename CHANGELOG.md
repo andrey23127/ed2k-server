@@ -20,6 +20,11 @@ Earlier releases are described in their release commit messages.
   `OP_SERVERIDENT` when the session has a NAT-T token and the server has IPv6
   UDP active with a publishable `ST_IPV6`; `ST_NATT_PROOF` (`0xA9`) stays `1`
   because deployed aMule and eMuleQt check `ST_NATT_PROOF == 1`.
+- **Obfuscated IPv6 UDP (`TCP + 12`, `TCP + 14`, `/64` key):** Added
+  `ip_obfuscate_v6` keying on the sender's `/64` prefix, bound IPv6 `TCP + 12`
+  (crypt ping) and `TCP + 14` (`portUDPobf`), returned the `/64` `ServerKey` in
+  `0x97` (both `0xA5` crypt-ping replies and extended `0x96`), and accepted
+  `0x6B`-obfuscated IPv6 datagrams (including proof-form `0x9F`).
 
 ### Cross-server NAT callback: forward requester user hash (issue #68)
 

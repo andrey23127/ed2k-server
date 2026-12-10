@@ -1062,10 +1062,15 @@ a `0x9F` (and without IPv6 endpoints below) the frame stays 30 bytes. Read
 also carries `ST_NATT_IPV6` (`0xA7`, u8 bit `0x01`); `ST_NATT_PROOF` (`0xA9`)
 stays `1` for backward compatibility with deployed clients that check `== 1`.
 A client that sees `ST_NATT_IPV6` bit 0 may send the 36-byte proof-form `0x9F`
-to the server's `0xAE` address on UDP port `TCP + 4` from any IPv6 address,
-sharing the monotonic proof counter with IPv4 (`natt_9f_proof_v6`). An
-accepted IPv6 proof updates a separate IPv6 UDP slot (`natt_udp6`) and never
-moves `natt_udp_ip` or `natt_udp_ports`. When **both** sides of a `0x60` have
+to the server's `0xAE` address on UDP port `TCP + 4` (plain) or `TCP + 14`
+(`portUDPobf`, obfuscated with `0x6B`) from any IPv6 address, sharing the
+monotonic proof counter with IPv4 (`natt_9f_proof_v6`). When IPv6 is enabled,
+the server also listens on IPv6 `TCP + 12` (crypt ping) and `TCP + 14`
+(`portUDPobf`): `ServerKey` for an IPv6 sender is derived from its `/64` prefix
+and returned in both `0xA5`-obfuscated `0x97` crypt-ping replies (`TCP + 12`)
+and extended `0x96` (`0x55AA`) replies (`TCP + 4` / `TCP + 14`). An accepted
+IPv6 proof updates a separate IPv6 UDP slot (`natt_udp6`) and never moves
+`natt_udp_ip` or `natt_udp_ports`. When **both** sides of a `0x60` have
 a fresh IPv6 slot, `0x61` grows to 54 bytes by appending
 `<peer_ip6 16 (network order)><peer_udp6 2 LE>` at offset 36 (padding missing
 `own_ip`/`own_udp` at bytes 30–35 with zeros so offset 36 never moves), and
