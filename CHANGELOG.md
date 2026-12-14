@@ -16,10 +16,12 @@ Earlier releases are described in their release commit messages.
   IPv6 slot, `0x61` appends `<peer_ip6 16><peer_udp6 2 LE>` at offset 36 (54
   bytes total, zero-padding bytes `30..36` when `own_ip`/`own_udp` is absent),
   allowing dual-stack and IPv6-only LowID pairs to hole-punch over IPv6.
-- **`ST_NATT_IPV6` (`0xA7`) announcement:** Announced as bit `0x01` in
-  `OP_SERVERIDENT` when the session has a NAT-T token and the server has IPv6
-  UDP active with a publishable `ST_IPV6`; `ST_NATT_PROOF` (`0xA9`) stays `1`
-  because deployed aMule and eMuleQt check `ST_NATT_PROOF == 1`.
+- **`ST_NATT_IPV6` (`0xA7`) announcement:** Announced in `OP_SERVERIDENT` when
+  the session has a NAT-T token and the server has IPv6 UDP active with a
+  publishable `ST_IPV6`: bit `0x01` (`NATT_IPV6_KEEPALIVE`) for IPv6 proof
+  `0x9F` + 54-byte `0x61`, plus bit `0x02` (`NATT_IPV6_OBFUSCATED`) when both
+  IPv6 `TCP + 12` and `TCP + 14` listeners are bound (`ST_NATT_PROOF` `0xA9`
+  stays `1` because deployed aMule and eMuleQt check `ST_NATT_PROOF == 1`).
 - **Obfuscated IPv6 UDP (`TCP + 12`, `TCP + 14`, `/64` key):** Added
   `ip_obfuscate_v6` keying on the sender's `/64` prefix, bound IPv6 `TCP + 12`
   (crypt ping) and `TCP + 14` (`portUDPobf`), returned the `/64` `ServerKey` in

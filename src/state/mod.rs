@@ -659,6 +659,10 @@ pub struct ServerState {
     /// IPv4 slots (`natt_udp_ip`, `natt_udp_ports`) so an IPv6 keepalive never
     /// moves or overwrites the IPv4 punch endpoint.
     pub natt_udp6: DashMap<UserHash, (std::net::Ipv6Addr, u16, Instant)>,
+    /// True when both IPv6 obfuscated UDP listeners (`TCP+12` crypt ping and
+    /// `TCP+14` `portUDPobf`) bound successfully at startup (issue #69). Gates
+    /// bit `0x02` (`NATT_IPV6_OBFUSCATED`) in `OP_SERVERIDENT`'s `ST_NATT_IPV6`.
+    pub ipv6_udp_obf_bound: std::sync::atomic::AtomicBool,
     /// Each client's last Lugdunum NAT callback request (UDP 0xA6): its
     /// endpoint, the key to answer it with, and its request allowance
     /// (`server::lugdunum_natt`). Swept after `lugdunum_natt::SEEN_TTL`.
@@ -1762,6 +1766,7 @@ impl ServerState {
             natt_proof_counter: DashMap::new(),
             natt_udp_ip: DashMap::new(),
             natt_udp6: DashMap::new(),
+            ipv6_udp_obf_bound: std::sync::atomic::AtomicBool::new(false),
             lugdunum_natt_seen: DashMap::new(),
             natt_keepalive_seen: DashMap::new(),
             natt_keepalive_waiters: DashMap::new(),

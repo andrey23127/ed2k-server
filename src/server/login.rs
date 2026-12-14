@@ -517,7 +517,14 @@ pub fn build_server_ident(cfg: &Config, state: &ServerState, client: &ClientHand
         tags.push(Tag::byte(ST_NATT_TOKEN, TagValue::Hash16(*t)));
         tags.push(Tag::byte(ST_NATT_PROOF, TagValue::U32(crate::server::natt_proof::VERSION)));
         if live.network.ipv6_enabled && advertised_ipv6 {
-            tags.push(Tag::byte(ST_NATT_IPV6, TagValue::U8(NATT_IPV6_KEEPALIVE)));
+            let mut bits = NATT_IPV6_KEEPALIVE;
+            if state
+                .ipv6_udp_obf_bound
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                bits |= NATT_IPV6_OBFUSCATED;
+            }
+            tags.push(Tag::byte(ST_NATT_IPV6, TagValue::U8(bits)));
         }
     }
     // OFFERFILES v1 (issue #19): all three or none, string-named so a
@@ -580,6 +587,10 @@ pub(crate) const ST_NATT_IPV6: u8 = 0xA7;
 /// IPv6 slot and appends `<peer_ip6 16><peer_udp6 2 LE>` at offset 36 of
 /// `0x61` when both sides have a fresh IPv6 slot.
 pub(crate) const NATT_IPV6_KEEPALIVE: u8 = 0x01;
+/// `ST_NATT_IPV6` bit 1: server has IPv6 `TCP + 12` (crypt ping) and
+/// `TCP + 14` (`portUDPobf`) bound, returns `/64`-derived `ServerKey` in
+/// `0x97`, and accepts `0x6B`-obfuscated IPv6 UDP datagrams (issue #69).
+pub(crate) const NATT_IPV6_OBFUSCATED: u8 = 0x02;
 /// `ST_IPV6_CALLBACK` — u8 feature bits of the IPv6 server callback (issue
 /// #62); bit 0 (`IPV6CB_CALLBACK`) says the server takes `0x64` and `0x65` and
 /// sends `0x26`. A basic-type tag, so a parser that does not know it skips it.
@@ -2559,7 +2570,7 @@ mod highid_observe_tests {
             read_tag_list(&mut cur, count)
         };
 
-        // Offered: ST_NATT_PROOF stays 1, and ST_NATT_IPV6 is 1.
+        // Offered without obf listeners bound: ST_NATT_PROOF stays 1, and ST_NATT_IPV6 is 0x01.
         let tags = parse_tags(build_server_ident(&cfg, &state, &client));
         assert!(tags.iter().any(|t| {
             t.name.as_byte() == Some(ST_NATT_PROOF)
@@ -2568,6 +2579,21 @@ mod highid_observe_tests {
         assert!(tags.iter().any(|t| {
             t.name.as_byte() == Some(ST_NATT_IPV6)
                 && matches!(t.value, TagValue::U8(NATT_IPV6_KEEPALIVE))
+        }));
+
+        // Offered with IPv6 TCP+12 and TCP+14 bound: ST_NATT_IPV6 is 0x03 (keepalive | obfuscated),
+        // while ST_NATT_PROOF still stays 1.
+        state
+            .ipv6_udp_obf_bound
+            .store(true, std::sync::atomic::Ordering::Release);
+        let tags = parse_tags(build_server_ident(&cfg, &state, &client));
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_NATT_PROOF)
+                && matches!(t.value, TagValue::U32(1))
+        }));
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_NATT_IPV6)
+                && matches!(t.value, TagValue::U8(b) if b == (NATT_IPV6_KEEPALIVE | NATT_IPV6_OBFUSCATED))
         }));
 
         // Not offered if ipv6_enabled is false.

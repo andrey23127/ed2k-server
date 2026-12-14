@@ -1025,7 +1025,7 @@ else the port you announced (`0xF9`, or the one in your `0x60`).
 | `OP_SERVER_NATT_KEEPALIVE` | `0x9F` | client → server (UDP) | `<userhash 16>`, or the token's proof `<userhash 16><counter 4><mac 16>` |
 | `OP_SERVERIDENT` tag `ST_NATT_TOKEN` | `0xAC`, 16 bytes | server → client (TCP) | the session's NAT-T token (since 0.9.87) |
 | `OP_SERVERIDENT` tag `ST_NATT_PROOF` | `0xA9`, u32 = 1 | server → client (TCP) | `0x9F` may carry the token's proof (since 0.9.88; kept `1` because deployed clients check `== 1`) |
-| `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, u8 = `0x01` | server → client (TCP) | bit 0: IPv6 proof `0x9F` uses a separate IPv6 slot and feeds 54-byte `0x61` (issue #69) |
+| `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, u8 bitmask | server → client (TCP) | bit `0x01`: IPv6 proof `0x9F` + 54-byte `0x61`; bit `0x02`: IPv6 obfuscated UDP bound (`TCP+12`/`TCP+14`, `/64` `ServerKey`) (issue #69) |
 | `OP_IDCHANGE` TCP flags bit | `0x20000` | server → client (TCP) | set when the server accepts `0x60` |
 
 To download from a LowID source **B**, send `0x60` with B's assigned id and your UDP
@@ -1059,8 +1059,11 @@ a `0x9F` (and without IPv6 endpoints below) the frame stays 30 bytes. Read
 
 **IPv6 UDP hole punch (issue #69).** When the server offers IPv6 on UDP
 (`network.ipv6_enabled` and a publishable `ST_IPV6` `0xAE`), `OP_SERVERIDENT`
-also carries `ST_NATT_IPV6` (`0xA7`, u8 bit `0x01`); `ST_NATT_PROOF` (`0xA9`)
+also carries `ST_NATT_IPV6` (`0xA7`, u8 bitmask); `ST_NATT_PROOF` (`0xA9`)
 stays `1` for backward compatibility with deployed clients that check `== 1`.
+Bit 0 (`0x01`, `NATT_IPV6_KEEPALIVE`) announces IPv6 proof `0x9F` + 54-byte `0x61`;
+bit 1 (`0x02`, `NATT_IPV6_OBFUSCATED`) is set only when both IPv6 obfuscated UDP
+listeners (`TCP + 12` crypt ping and `TCP + 14` `portUDPobf`) bound at startup.
 A client that sees `ST_NATT_IPV6` bit 0 may send the 36-byte proof-form `0x9F`
 to the server's `0xAE` address on UDP port `TCP + 4` (plain) or `TCP + 14`
 (`portUDPobf`, obfuscated with `0x6B`) from any IPv6 address, sharing the

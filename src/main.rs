@@ -935,22 +935,32 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
                             "IPv6 UDP listener could not bind — continuing with IPv4 only"),
         }
 
+        let mut v6_obf_ping_bound = false;
         let p6_s2s_obf = cfg.network.tcp_port.wrapping_add(12);
         match UdpServer::bind_v6(Arc::clone(&cfg), Arc::clone(&state), p6_s2s_obf, seckey).await {
             Ok(srv) => {
+                v6_obf_ping_bound = true;
                 tokio::spawn(async move { srv.run().await });
             }
             Err(e) => warn!(port = p6_s2s_obf, error = %e,
                             "IPv6 UDP obfping listener (TCP+12) could not bind"),
         }
 
+        let mut v6_obf_port_bound = false;
         let p6_obf = cfg.network.tcp_port.wrapping_add(14);
         match UdpServer::bind_v6(Arc::clone(&cfg), Arc::clone(&state), p6_obf, seckey).await {
             Ok(srv) => {
+                v6_obf_port_bound = true;
                 tokio::spawn(async move { srv.run().await });
             }
             Err(e) => warn!(port = p6_obf, error = %e,
                             "IPv6 portUDPobf listener (TCP+14) could not bind"),
+        }
+
+        if v6_obf_ping_bound && v6_obf_port_bound {
+            state
+                .ipv6_udp_obf_bound
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
