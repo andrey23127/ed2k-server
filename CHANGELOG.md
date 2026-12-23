@@ -2,6 +2,29 @@
 
 Earlier releases are described in their release commit messages.
 
+## 0.9.92
+
+### Cross-server NAT callback over IPv6 (issue #70)
+
+- **IPv6 foreign `0xA6` support:** `lugdunum_natt::handle_foreign` now accepts
+  obfuscated IPv6 cross-server callback requests (25+ bytes; 16-byte requester
+  hash required) toward LowID targets with a fresh `natt_udp6` slot.
+- **Zero-change target wake & immediate answer:** Targets are woken with the
+  existing 54-byte `OP_LOWID_HOLEPUNCH_INFO` (`0x61`, `role = 1`,
+  `peer_id = 0xFFFFFFFF`, zeroed IPv4 fields, requester's IPv6 endpoint at
+  offset 36), avoiding any new `CT_SERVER_FLAGS` bit or `0x37` form. The server
+  immediately sends (and resends at +1.2 s / +3.0 s) the 45-byte `0xA7` IPv6
+  answer (`answer_packet_v6`) from the receiving IPv6 socket.
+- **Discovery in `0xA3` and `ST_NATT_IPV6`:** New-format `OP_SERVER_DESC_RES`
+  (`0xA3`) appends `ST_IPV6` (`0xAE`) and `ST_NATT_IPV6` (`0xA7`, bit `0x04`
+  `NATT_IPV6_FOREIGN`, yielding `0x07`) when `holepunch_foreign`,
+  `ipv6_enabled`, `ipv6_udp_obf_bound`, and a publishable `this_ip6` are all
+  present. `OP_SERVERIDENT` sets bit `0x04` under the same condition.
+- **IPv6 anti-abuse limits:** Foreign IPv6 request rates are keyed by `/64`
+  prefix in `natcb_foreign_sources`, distinct targets are capped at `60` per
+  `/48` prefix in the new `natcb_foreign_targets_v6` table (swept periodically
+  in `main.rs`), and the per-target `6/min` wake cap is shared with IPv4.
+
 ## 0.9.91
 
 ### LowID hole punch over IPv6 (issue #69)

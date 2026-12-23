@@ -1103,6 +1103,9 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
                 state_clean
                     .natcb_foreign_sources
                     .retain(|_, s| !s.idle());
+                state_clean
+                    .natcb_foreign_targets_v6
+                    .retain(|_, s| !s.idle());
                 state_clean.smart_sources.sweep_expired();
                 ed2k_server::server::ipv6_probe::sweep(&state_clean);
                 state_clean

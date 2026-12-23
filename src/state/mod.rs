@@ -679,6 +679,10 @@ pub struct ServerState {
     /// Cross-server NAT callback (issue #40): each foreign requester's
     /// allowance and the targets it named, by source IP. Swept when idle.
     pub natcb_foreign_sources: DashMap<IpAddr, crate::server::lugdunum_natt::ForeignSource>,
+    /// Cross-server IPv6 NAT callback (issue #70): distinct targets named per
+    /// `/48` prefix in `FOREIGN_TARGET_WINDOW`, so a LowID sweep cannot reset
+    /// its budget by rotating `/64` subnets inside a `/56` or `/48` allocation.
+    pub natcb_foreign_targets_v6: DashMap<[u8; 6], crate::server::lugdunum_natt::ForeignTargetWindow>,
     /// Foreign wake-ups each target got in the last minute.
     pub natcb_foreign_wakes: DashMap<UserHash, std::collections::VecDeque<Instant>>,
     /// When each user hash last had its live session probed because a login
@@ -1771,6 +1775,7 @@ impl ServerState {
             natt_keepalive_seen: DashMap::new(),
             natt_keepalive_waiters: DashMap::new(),
             natcb_foreign_sources: DashMap::new(),
+            natcb_foreign_targets_v6: DashMap::new(),
             natcb_foreign_wakes: DashMap::new(),
             takeover_probes: DashMap::new(),
             holepunch_recent: DashMap::new(),

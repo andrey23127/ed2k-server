@@ -882,7 +882,7 @@ pub(crate) fn observed_udp6(
 /// When both sides have a fresh IPv6 UDP slot, `own_*` is padded with 6 zeros
 /// if absent and `<peer_ip6 16><peer_udp6 2 LE>` follows at offset 36 (54 B).
 #[allow(clippy::too_many_arguments)]
-fn build_info(
+pub(crate) fn build_info(
     ip: IpAddr,
     tcp_port: u16,
     udp_port: u16,

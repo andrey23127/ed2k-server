@@ -1025,7 +1025,7 @@ else the port you announced (`0xF9`, or the one in your `0x60`).
 | `OP_SERVER_NATT_KEEPALIVE` | `0x9F` | client → server (UDP) | `<userhash 16>`, or the token's proof `<userhash 16><counter 4><mac 16>` |
 | `OP_SERVERIDENT` tag `ST_NATT_TOKEN` | `0xAC`, 16 bytes | server → client (TCP) | the session's NAT-T token (since 0.9.87) |
 | `OP_SERVERIDENT` tag `ST_NATT_PROOF` | `0xA9`, u32 = 1 | server → client (TCP) | `0x9F` may carry the token's proof (since 0.9.88; kept `1` because deployed clients check `== 1`) |
-| `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, u8 bitmask | server → client (TCP) | bit `0x01`: IPv6 proof `0x9F` + 54-byte `0x61`; bit `0x02`: IPv6 obfuscated UDP bound (`TCP+12`/`TCP+14`, `/64` `ServerKey`) (issue #69) |
+| `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, u8 bitmask | server → client (TCP) | bit `0x01`: IPv6 proof `0x9F` + 54-byte `0x61`; bit `0x02`: IPv6 obfuscated UDP bound (`TCP+12`/`TCP+14`, `/64` `ServerKey`); bit `0x04`: cross-server IPv6 `0xA6` (issues #69, #70) |
 | `OP_IDCHANGE` TCP flags bit | `0x20000` | server → client (TCP) | set when the server accepts `0x60` |
 
 To download from a LowID source **B**, send `0x60` with B's assigned id and your UDP
@@ -1258,6 +1258,22 @@ and on the target:
 - per source IP, a burst of 10 requests, then one a second;
 - per source IP, at most 60 different target ids in 10 minutes, counted
   whether they exist or not, which stops a sweep over LowIDs;
+
+**Cross-server NAT callback over IPv6 (issue #70).** Mirrors the IPv4 flow
+above using the `/64`-keyed obfuscated IPv6 UDP listeners from issue #69:
+
+| Step | Wire |
+|---|---|
+| Is it offered? | New-format `0xA3` (`OP_SERVER_DESC_RES`) adds `ST_IPV6` (`0xAE`, 16-byte hash) and `ST_NATT_IPV6` (`0xA7`, u8 with bit `0x04`, i.e. `0x07`) when `holepunch_foreign` is on, `ipv6_enabled` is on, both IPv6 obfuscated UDP sockets (`TCP+12`, `TCP+14`) are bound, and `this_ip6` is publishable. `OP_SERVERIDENT` also sets bit `0x04` under the same condition |
+| Key | IPv6 crypt ping (`TCP+12`) or extended `0x96` (`0x55AA`) gives the requester's `/64` `ServerKey` |
+| Request, requester → target's server, UDP/IPv6 | `0xA6` `<target_id 4><0 4><crypt 1><hash 16>` (25 bytes minimum; requester hash is mandatory), obfuscated with `0x6B` using the `/64` key |
+| Wake, server → target, TCP | Reuses the existing 54-byte `0x61` (`OP_LOWID_HOLEPUNCH_INFO`) with zeroed IPv4 fields, `role = 1`, `peer_id = 0xFFFFFFFF`, `peer_crypt = requester_crypt`, and the requester's IPv6 endpoint at offset 36 (no new `CT_SERVER_FLAGS` bit or `0x37` form required) |
+| Answer, server → requester, UDP/IPv6 | Sent **immediately** (target already has a fresh `natt_udp6`) from the receiving IPv6 socket, obfuscated with `0xA5`: `0xA7` `<0 4><0 2><target_id 4><crypt 1><hash 16><target_ip6 16><target_udp6 2 LE>` (45-byte body, 47 bytes total), resent at +1.2 s and +3.0 s |
+
+Rate limiting on IPv6 counts requests per `/64` prefix (same burst 10, then
+1/s) and caps distinct target IDs per `/48` prefix (`60` per 10 min) so
+rotating `/64`s inside one allocation cannot reset a sweep; the per-target
+wake cap (`6/min`) is shared across IPv4 and IPv6.
 - per target, at most 6 foreign wake-ups a minute;
 - one answer in flight per requester address and target, inside the shared
   hole-punch retry pool.

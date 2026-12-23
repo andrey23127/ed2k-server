@@ -90,9 +90,13 @@ pub const FOREIGN_MAX_TARGETS: usize = 60;
 pub const FOREIGN_TARGET_WINDOW: Duration = Duration::from_secs(600);
 /// Foreign wake-ups one target may get a minute.
 pub const FOREIGN_WAKES_PER_MIN: usize = 6;
+/// `peer_id` placed in the 54-byte `0x61` wake sent to a target on a
+/// cross-server IPv6 NAT callback (issue #70). Chosen so clients never match
+/// it to an in-flight `0x60` request of their own (eMuleQt may match ID `0`).
+pub const FOREIGN_V6_PEER_ID: u32 = u32::MAX;
 
-/// One foreign requester (by source IP): its allowance and the targets it
-/// named recently.
+/// One foreign requester (by source IP, or masked `/64` for IPv6): its
+/// allowance and the targets it named recently.
 pub struct ForeignSource {
     bucket: crate::admission::TokenBucket,
     targets: HashMap<u32, Instant>,
@@ -106,11 +110,26 @@ impl ForeignSource {
     }
 }
 
+/// Distinct targets named by an IPv6 `/48` prefix in `FOREIGN_TARGET_WINDOW`
+/// (issue #70), so a LowID sweep cannot reset its budget by rotating `/64`s.
+pub struct ForeignTargetWindow {
+    targets: HashMap<u32, Instant>,
+    last: Instant,
+}
+
+impl ForeignTargetWindow {
+    /// Nothing left to remember: the sweep may drop it.
+    pub fn idle(&self) -> bool {
+        self.last.elapsed() >= FOREIGN_TARGET_WINDOW
+    }
+}
+
 /// The answer a foreign requester is owed once the target has sent its
-/// `0x9F` (or the wait is over). The caller waits on `rx`, then sends
-/// `answer_packet` to `to`.
+/// `0x9F` (or the wait is over, or immediately on IPv6 where `natt_udp6` is
+/// already fresh). The caller waits on `rx` when `Some`, then sends
+/// `answer_packet` / `answer_packet_v6` to `to`.
 pub struct ForeignAnswer {
-    pub rx: tokio::sync::oneshot::Receiver<()>,
+    pub rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub target: [u8; 16],
     pub to: SocketAddr,
     pub obf: (u32, u8),
@@ -176,6 +195,7 @@ pub enum Refused {
     ForeignRateLimited,
     ForeignTooManyTargets,
     ForeignTargetLimited,
+    TargetNoIpv6,
 }
 
 impl Refused {
@@ -198,6 +218,7 @@ impl Refused {
             Refused::ForeignRateLimited => "natcb_foreign_rate_limited",
             Refused::ForeignTooManyTargets => "natcb_foreign_too_many_targets",
             Refused::ForeignTargetLimited => "natcb_foreign_target_limited",
+            Refused::TargetNoIpv6 => "natcb_target_no_ipv6",
         }
     }
 }
@@ -221,6 +242,18 @@ fn v4(ip: IpAddr) -> Option<std::net::Ipv4Addr> {
         IpAddr::V4(a) => Some(a),
         IpAddr::V6(a) => a.to_ipv4_mapped(),
     }
+}
+
+fn mask_v6_64(ip: std::net::Ipv6Addr) -> std::net::Ipv6Addr {
+    let o = ip.octets();
+    std::net::Ipv6Addr::from([
+        o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+}
+
+fn prefix_v6_48(ip: std::net::Ipv6Addr) -> [u8; 6] {
+    let o = ip.octets();
+    [o[0], o[1], o[2], o[3], o[4], o[5]]
 }
 
 /// `(CT_SERVER_FLAGS >> 9) & 7`: bit 0 supports the crypt layer, bit 1
@@ -372,7 +405,9 @@ pub fn handle_foreign(
     let requester_crypt = payload.get(8).map_or(0, |b| b & 7);
     let requester_hash: Option<[u8; 16]> =
         (payload.len() >= 25).then(|| payload[9..25].try_into().unwrap());
-    let ip = v4(peer.ip()).ok_or(Refused::WrongAddress)?;
+    let Some(ip) = v4(peer.ip()) else {
+        return handle_foreign_v6(state, payload, peer, obf, local_port);
+    };
     let now = Instant::now();
     {
         let mut src = state
@@ -466,7 +501,7 @@ pub fn handle_foreign(
                     .or_default()
                     .push(tx);
                 Some(ForeignAnswer {
-                    rx,
+                    rx: Some(rx),
                     target: target.user_hash,
                     to: peer,
                     obf,
@@ -483,6 +518,170 @@ pub fn handle_foreign(
         None
     };
     Ok((deliver(state, &target, body), answer))
+}
+
+/// Cross-server NAT callback over IPv6 (issue #70).
+///
+/// Requester hash is mandatory (`len >= 25`). Rate-limits per `/64` prefix in
+/// `natcb_foreign_sources` and caps distinct targets per `/48` prefix in
+/// `natcb_foreign_targets_v6` (while sharing the per-target wake cap with IPv4).
+/// Wakes the target with the existing 54-byte `OP_LOWID_HOLEPUNCH_INFO` (`0x61`)
+/// using `role = 1`, `peer_id = FOREIGN_V6_PEER_ID` (`0xFFFFFFFF`), zeroed IPv4
+/// fields, and the requester's IPv6 endpoint — no new login bit or `0x37` form
+/// is required, and because the target already has a fresh `natt_udp6`, the
+/// caller sends the 45-byte `0xA7` answer immediately (`rx: None`).
+fn handle_foreign_v6(
+    state: &ServerState,
+    payload: &[u8],
+    peer: SocketAddr,
+    obf: (u32, u8),
+    local_port: u16,
+) -> Result<(Forward, Option<ForeignAnswer>), Refused> {
+    let IpAddr::V6(req_v6) = peer.ip() else {
+        return Err(Refused::WrongAddress);
+    };
+    if peer.port() == 0 {
+        return Err(Refused::WrongAddress);
+    }
+    crate::server::holepunch::count(state, "foreign_natcb_v6_requests");
+    if payload.len() < 25 {
+        return Err(Refused::Short);
+    }
+    let target_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let requester_crypt = payload[8] & 7;
+    let requester_hash: [u8; 16] = payload[9..25].try_into().unwrap();
+    let now = Instant::now();
+    {
+        let rate_key = IpAddr::V6(mask_v6_64(req_v6));
+        let mut src = state
+            .natcb_foreign_sources
+            .entry(rate_key)
+            .or_insert_with(|| ForeignSource {
+                bucket: crate::admission::TokenBucket::new(1, 10, now),
+                targets: HashMap::new(),
+                last: now,
+            });
+        src.last = now;
+        if !src.bucket.take(1, now) {
+            return Err(Refused::ForeignRateLimited);
+        }
+    }
+    {
+        let sweep_key = prefix_v6_48(req_v6);
+        let mut win = state
+            .natcb_foreign_targets_v6
+            .entry(sweep_key)
+            .or_insert_with(|| ForeignTargetWindow {
+                targets: HashMap::new(),
+                last: now,
+            });
+        win.last = now;
+        win.targets
+            .retain(|_, t| t.elapsed() < FOREIGN_TARGET_WINDOW);
+        if !win.targets.contains_key(&target_id) && win.targets.len() >= FOREIGN_MAX_TARGETS {
+            return Err(Refused::ForeignTooManyTargets);
+        }
+        win.targets.insert(target_id, now);
+    }
+    let target = state
+        .client_by_assigned_id(target_id)
+        .ok_or(Refused::UnknownTarget)?;
+    if target.is_high_id {
+        return Err(Refused::TargetHighId);
+    }
+    if !target.is_alive() {
+        return Err(Refused::TargetGone);
+    }
+    // A target with a fresh `natt_udp6` already speaks IPv6 proof `0x9F` and
+    // accepts the 54-byte `0x61` hole-punch info frame (issue #69).
+    if crate::server::holepunch::observed_udp6(state, &target.user_hash).is_none() {
+        return Err(Refused::TargetNoIpv6);
+    }
+    if !crypt_compatible(requester_crypt, crypt_setting(target.server_flags)) {
+        return Err(Refused::CryptMismatch);
+    }
+    {
+        let mut w = state.natcb_foreign_wakes.entry(target.user_hash).or_default();
+        while w.front().is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+            w.pop_front();
+        }
+        if w.len() >= FOREIGN_WAKES_PER_MIN {
+            return Err(Refused::ForeignTargetLimited);
+        }
+        w.push_back(now);
+    }
+    let wake_frame = crate::server::holepunch::build_info(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        0,
+        0,
+        &requester_hash,
+        1,
+        FOREIGN_V6_PEER_ID,
+        Some(requester_crypt),
+        None,
+        Some((req_v6, peer.port())),
+    );
+    let mut pseudo = req_v6.octets();
+    pseudo[14] ^= peer.port() as u8;
+    pseudo[15] ^= (peer.port() >> 8) as u8;
+    let answer = state
+        .admission
+        .try_retry(pseudo, target_id)
+        .ok()
+        .map(|guards| ForeignAnswer {
+            rx: None,
+            target: target.user_hash,
+            to: peer,
+            obf,
+            local_port,
+            requester_crypt,
+            guards,
+        });
+    Ok((
+        Forward::Tcp {
+            target: target.user_hash,
+            frame: wake_frame,
+        },
+        answer,
+    ))
+}
+
+/// `[0xE3][0xA7]<0 4><0 2><target_id 4><crypt 1><hash 16><target_ip6 16><target_udp6 2 LE>`
+/// (47 bytes total: 2-byte header + 45-byte body) for a foreign IPv6 requester
+/// (issue #70). `None` when the target is gone, HighID, lacks a fresh
+/// `natt_udp6`, or has incompatible crypt settings.
+pub fn answer_packet_v6(
+    state: &ServerState,
+    target: &[u8; 16],
+    requester_crypt: u8,
+) -> Option<Vec<u8>> {
+    let t = state.clients.get(target).map(|c| c.clone())?;
+    if !t.is_alive() || t.is_high_id {
+        return None;
+    }
+    let (t_ip6, t_udp6) = crate::server::holepunch::observed_udp6(state, &t.user_hash)?;
+    let target_crypt = crypt_setting(t.server_flags);
+    if !crypt_compatible(requester_crypt, target_crypt) {
+        return None;
+    }
+    let both = (target_crypt & requester_crypt & 1) != 0;
+    let asked = ((target_crypt | requester_crypt) & 2) != 0;
+    let crypt_byte = if both && asked {
+        target_crypt | 0x80
+    } else {
+        target_crypt
+    };
+    let mut packet = Vec::with_capacity(2 + 45);
+    packet.push(0xE3);
+    packet.push(OP_NAT_CALLBACK_UDP);
+    packet.extend_from_slice(&0u32.to_le_bytes());
+    packet.extend_from_slice(&0u16.to_le_bytes());
+    packet.extend_from_slice(&t.assigned_id.to_le_bytes());
+    packet.push(crypt_byte);
+    packet.extend_from_slice(&t.user_hash);
+    packet.extend_from_slice(&t_ip6.octets());
+    packet.extend_from_slice(&t_udp6.to_le_bytes());
+    Some(packet)
 }
 
 /// `[0xE3][0xA7]<target_ip><target_udp_port><target_id><crypt><hash>` for a
@@ -829,7 +1028,7 @@ mod tests {
         assert_eq!((a.to, a.obf, a.local_port), (peer, KEY.unwrap(), 6086));
         // The target's 0x9F releases it.
         crate::server::holepunch::keepalive_arrived(&s, &[0xB; 16]);
-        assert!(matches!(a.rx.await, Ok(())));
+        assert!(matches!(a.rx.unwrap().await, Ok(())));
         let packet = answer_packet(&s, &[0xB; 16], 0x03).unwrap();
         assert_eq!(&packet[..2], &[0xE3, 0xA7]);
         assert_eq!(&packet[2..12], &[9, 9, 9, 9, 0x50, 0xC3, 13, 0, 0, 0]);
@@ -866,8 +1065,10 @@ mod tests {
         assert!(crypt_compatible(0x07, 0x01) && crypt_compatible(0x01, 0x07));
         assert!(crypt_compatible(0x07, 0x07) && crypt_compatible(0x00, 0x00));
         assert!(!crypt_compatible(0x07, 0x00) && !crypt_compatible(0x00, 0x07));
+        // Issue #70: IPv6 foreign requests are accepted now, and require the
+        // 16-byte requester hash (so an 8-byte request is Refused::Short).
         let v6: SocketAddr = "[2001:db8::1]:40000".parse().unwrap();
-        assert_eq!(handle(&s, &foreign(15), v6, KEY, 6086).unwrap_err(), Refused::WrongAddress);
+        assert_eq!(handle(&s, &foreign(15), v6, KEY, 6086).unwrap_err(), Refused::Short);
     }
 
     /// The limits: a burst then 1/s per source, 60 different targets in 10
@@ -1065,6 +1266,168 @@ mod tests {
         assert_eq!(
             handle(&s, &foreign_with_hash(15, 0x07, &req_hash), peer, KEY, 6086).unwrap_err(),
             Refused::CryptMismatch
+        );
+    }
+
+    #[test]
+    fn foreign_ipv6_wakes_target_with_54b_0x61_and_builds_45b_0x_a7_answer() {
+        let s = st();
+        let req_hash = [0xA; 16];
+        let tgt_ip6: std::net::Ipv6Addr = "2001:db8:cafe::42".parse().unwrap();
+        let req_ip6: std::net::Ipv6Addr = "2001:db8:beef::99".parse().unwrap();
+        let req_peer = SocketAddr::new(IpAddr::V6(req_ip6), 41234);
+        let _tgt = client(&s, 0xB, 13, [9, 9, 9, 9], EXT | 0xE00); // requires crypt
+        s.natt_udp6.insert([0xB; 16], (tgt_ip6, 51234, Instant::now()));
+
+        let (f, answer) =
+            handle(&s, &foreign_with_hash(13, 0x07, &req_hash), req_peer, KEY, 6096).unwrap();
+        let answer = answer.expect("immediate foreign IPv6 answer expected");
+        assert!(answer.rx.is_none(), "IPv6 foreign answer must not wait for 0x9F");
+        assert_eq!(answer.to, req_peer);
+        assert_eq!(answer.local_port, 6096);
+
+        let Forward::Tcp { target, frame } = f else {
+            panic!("{f:?}");
+        };
+        assert_eq!(target, [0xB; 16]);
+        assert_eq!(frame.opcode, crate::proto::opcodes::OP_LOWID_HOLEPUNCH_INFO);
+        assert_eq!(frame.payload.len(), crate::server::holepunch::INFO_V6_LEN);
+        assert_eq!(&frame.payload[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&frame.payload[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&frame.payload[8..24], &req_hash);
+        assert_eq!(frame.payload[24], 1);
+        assert_eq!(
+            u32::from_le_bytes(frame.payload[25..29].try_into().unwrap()),
+            FOREIGN_V6_PEER_ID
+        );
+        assert_eq!(frame.payload[29], 0x07);
+        assert_eq!(&frame.payload[30..36], &[0; 6]);
+        assert_eq!(&frame.payload[36..52], &req_ip6.octets());
+        assert_eq!(
+            u16::from_le_bytes(frame.payload[52..54].try_into().unwrap()),
+            41234
+        );
+
+        let pkt = answer_packet_v6(&s, &[0xB; 16], 0x07).expect("45B 0xA7 packet");
+        assert_eq!(pkt.len(), 2 + 45);
+        assert_eq!(&pkt[0..2], &[0xE3, OP_NAT_CALLBACK_UDP]);
+        assert_eq!(&pkt[2..6], &[0, 0, 0, 0]);
+        assert_eq!(&pkt[6..8], &[0, 0]);
+        assert_eq!(u32::from_le_bytes(pkt[8..12].try_into().unwrap()), 13);
+        assert_eq!(pkt[12], 0x07 | 0x80);
+        assert_eq!(&pkt[13..29], &[0xB; 16]);
+        assert_eq!(&pkt[29..45], &tgt_ip6.octets());
+        assert_eq!(u16::from_le_bytes(pkt[45..47].try_into().unwrap()), 51234);
+    }
+
+    #[test]
+    fn foreign_ipv6_rejects_short_plain_no_v6_and_crypt_mismatch() {
+        let s = st();
+        let req_hash = [0xA; 16];
+        let req_peer: SocketAddr = "[2001:db8:beef::1]:40000".parse().unwrap();
+        let _no_v6 = client(&s, 0xB, 13, [9, 9, 9, 1], EXT | 0x200);
+        let _req_crypt = client(&s, 0xC, 15, [9, 9, 9, 2], EXT | 0xE00);
+        s.natt_udp6.insert(
+            [0xC; 16],
+            ("2001:db8:cafe::2".parse().unwrap(), 50002, Instant::now()),
+        );
+
+        // Plain (unobfuscated) rejected.
+        assert_eq!(
+            handle(&s, &foreign_with_hash(15, 0x01, &req_hash), req_peer, None, 6096).unwrap_err(),
+            Refused::NotObfuscated
+        );
+        // Hash is mandatory on IPv6 (< 25 bytes rejected).
+        assert_eq!(
+            handle(&s, &foreign(15), req_peer, KEY, 6096).unwrap_err(),
+            Refused::Short
+        );
+        let mut short_hash = foreign(15);
+        short_hash.push(0x01);
+        short_hash.extend_from_slice(&req_hash[..15]); // 24 bytes
+        assert_eq!(
+            handle(&s, &short_hash, req_peer, KEY, 6096).unwrap_err(),
+            Refused::Short
+        );
+        // Target without fresh natt_udp6 rejected.
+        assert_eq!(
+            handle(&s, &foreign_with_hash(13, 0x01, &req_hash), req_peer, KEY, 6096).unwrap_err(),
+            Refused::TargetNoIpv6
+        );
+        // Incompatible crypt rejected.
+        assert_eq!(
+            handle(&s, &foreign_with_hash(15, 0x00, &req_hash), req_peer, KEY, 6096).unwrap_err(),
+            Refused::CryptMismatch
+        );
+        // Port 0 rejected.
+        let zero_port: SocketAddr = "[2001:db8:beef::1]:0".parse().unwrap();
+        assert_eq!(
+            handle(&s, &foreign_with_hash(15, 0x01, &req_hash), zero_port, KEY, 6096).unwrap_err(),
+            Refused::WrongAddress
+        );
+    }
+
+    #[test]
+    fn foreign_ipv6_rate_limits_by_64_and_sweeps_by_48() {
+        let s = st();
+        let req_hash = [0xA; 16];
+        let _tgt = client(&s, 0xB, 13, [9, 9, 9, 9], EXT | 0x200);
+        s.natt_udp6.insert(
+            [0xB; 16],
+            ("2001:db8:cafe::13".parse().unwrap(), 50013, Instant::now()),
+        );
+
+        // Two hosts in the same /64 share the 10-burst rate bucket.
+        let mut allowed_same_64 = 0usize;
+        for i in 0..20u32 {
+            let host = if i % 2 == 0 { "1" } else { "2" };
+            let peer: SocketAddr = format!("[2001:db8:1111:1::{host}]:40000").parse().unwrap();
+            if handle(&s, &foreign_with_hash(1000 + i, 0x01, &req_hash), peer, KEY, 6096).err()
+                != Some(Refused::ForeignRateLimited)
+            {
+                allowed_same_64 += 1;
+            }
+        }
+        assert!((10..=11).contains(&allowed_same_64), "{allowed_same_64}");
+
+        // Distinct targets are capped at 60 per /48 even when rotating /64 subnets.
+        let prefix48 = prefix_v6_48("2001:db8:2222::1".parse().unwrap());
+        let mut win = ForeignTargetWindow {
+            targets: HashMap::new(),
+            last: Instant::now(),
+        };
+        for t in 0..FOREIGN_MAX_TARGETS as u32 {
+            win.targets.insert(2000 + t, Instant::now());
+        }
+        s.natcb_foreign_targets_v6.insert(prefix48, win);
+
+        let same_48_other_64: SocketAddr = "[2001:db8:2222:99::1]:40000".parse().unwrap();
+        assert_eq!(
+            handle(&s, &foreign_with_hash(5000, 0x01, &req_hash), same_48_other_64, KEY, 6096)
+                .unwrap_err(),
+            Refused::ForeignTooManyTargets
+        );
+        // A different /48 is unaffected.
+        let other_48: SocketAddr = "[2001:db8:3333:1::1]:40000".parse().unwrap();
+        assert_eq!(
+            handle(&s, &foreign_with_hash(5000, 0x01, &req_hash), other_48, KEY, 6096)
+                .unwrap_err(),
+            Refused::UnknownTarget
+        );
+
+        // Per-target wake limit (6/min) is shared across IPv4 and IPv6.
+        let v4_peer = |i: u8| -> SocketAddr { format!("5.6.7.{i}:40000").parse().unwrap() };
+        for i in 1..=3u8 {
+            assert!(handle(&s, &foreign(13), v4_peer(i), KEY, 6086).is_ok());
+        }
+        for i in 1..=3u8 {
+            let v6_peer: SocketAddr = format!("[2001:db8:444{i}::1]:40000").parse().unwrap();
+            assert!(handle(&s, &foreign_with_hash(13, 0x01, &req_hash), v6_peer, KEY, 6096).is_ok());
+        }
+        let seventh_v6: SocketAddr = "[2001:db8:4449::1]:40000".parse().unwrap();
+        assert_eq!(
+            handle(&s, &foreign_with_hash(13, 0x01, &req_hash), seventh_v6, KEY, 6096).unwrap_err(),
+            Refused::ForeignTargetLimited
         );
     }
 }

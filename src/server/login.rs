@@ -523,6 +523,9 @@ pub fn build_server_ident(cfg: &Config, state: &ServerState, client: &ClientHand
                 .load(std::sync::atomic::Ordering::Acquire)
             {
                 bits |= NATT_IPV6_OBFUSCATED;
+                if crate::server::lugdunum_natt::foreign_enabled(&live) {
+                    bits |= NATT_IPV6_FOREIGN;
+                }
             }
             tags.push(Tag::byte(ST_NATT_IPV6, TagValue::U8(bits)));
         }
@@ -567,7 +570,7 @@ pub async fn assign_client_id(
 ///
 /// Same tag id and encoding a client uses for `CT_MOD_IP_V6`; the two directions
 /// share the number, unlike the capability bits.
-const ST_IPV6: u8 = 0xAE;
+pub(crate) const ST_IPV6: u8 = 0xAE;
 
 /// `ST_IPV6_STATUS` — the server's verdict on the client's advertised IPv6.
 const ST_IPV6_STATUS: u8 = 0xAB;
@@ -591,6 +594,9 @@ pub(crate) const NATT_IPV6_KEEPALIVE: u8 = 0x01;
 /// `TCP + 14` (`portUDPobf`) bound, returns `/64`-derived `ServerKey` in
 /// `0x97`, and accepts `0x6B`-obfuscated IPv6 UDP datagrams (issue #69).
 pub(crate) const NATT_IPV6_OBFUSCATED: u8 = 0x02;
+/// `ST_NATT_IPV6` bit 2: server accepts cross-server (foreign) `0xA6`
+/// NAT callback requests over IPv6 (issue #70).
+pub(crate) const NATT_IPV6_FOREIGN: u8 = 0x04;
 /// `ST_IPV6_CALLBACK` — u8 feature bits of the IPv6 server callback (issue
 /// #62); bit 0 (`IPV6CB_CALLBACK`) says the server takes `0x64` and `0x65` and
 /// sends `0x26`. A basic-type tag, so a parser that does not know it skips it.
@@ -2581,12 +2587,16 @@ mod highid_observe_tests {
                 && matches!(t.value, TagValue::U8(NATT_IPV6_KEEPALIVE))
         }));
 
-        // Offered with IPv6 TCP+12 and TCP+14 bound: ST_NATT_IPV6 is 0x03 (keepalive | obfuscated),
-        // while ST_NATT_PROOF still stays 1.
+        // Offered with IPv6 TCP+12 and TCP+14 bound and holepunch_foreign off:
+        // ST_NATT_IPV6 is 0x03 (keepalive | obfuscated), while ST_NATT_PROOF stays 1.
+        let mut cfg_no_foreign = (*cfg).clone();
+        cfg_no_foreign.network.holepunch_foreign = false;
+        let cfg_no_foreign = std::sync::Arc::new(cfg_no_foreign);
+        state.live_cfg.store(std::sync::Arc::clone(&cfg_no_foreign));
         state
             .ipv6_udp_obf_bound
             .store(true, std::sync::atomic::Ordering::Release);
-        let tags = parse_tags(build_server_ident(&cfg, &state, &client));
+        let tags = parse_tags(build_server_ident(&cfg_no_foreign, &state, &client));
         assert!(tags.iter().any(|t| {
             t.name.as_byte() == Some(ST_NATT_PROOF)
                 && matches!(t.value, TagValue::U32(1))
@@ -2594,6 +2604,19 @@ mod highid_observe_tests {
         assert!(tags.iter().any(|t| {
             t.name.as_byte() == Some(ST_NATT_IPV6)
                 && matches!(t.value, TagValue::U8(b) if b == (NATT_IPV6_KEEPALIVE | NATT_IPV6_OBFUSCATED))
+        }));
+
+        // Offered with IPv6 TCP+12 and TCP+14 bound and holepunch_foreign on:
+        // ST_NATT_IPV6 is 0x07 (keepalive | obfuscated | foreign), ST_NATT_PROOF stays 1.
+        state.live_cfg.store(std::sync::Arc::clone(&cfg));
+        let tags = parse_tags(build_server_ident(&cfg, &state, &client));
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_NATT_PROOF)
+                && matches!(t.value, TagValue::U32(1))
+        }));
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_NATT_IPV6)
+                && matches!(t.value, TagValue::U8(b) if b == (NATT_IPV6_KEEPALIVE | NATT_IPV6_OBFUSCATED | NATT_IPV6_FOREIGN))
         }));
 
         // Not offered if ipv6_enabled is false.

@@ -983,16 +983,21 @@ impl UdpServer {
         if foreign && key.starts_with("natcb_forwarded") {
             *self.state.block_stats.entry("natcb_forwarded_foreign".to_string()).or_insert(0) += 1;
         }
-        // Cross-server (issue #40): the requester's answer once the target
-        // sent its 0x9F, or after the wait. From the port it wrote to.
+        // Cross-server (issues #40, #70): the requester's answer — after the
+        // target's 0x9F (or wait) on IPv4, or immediately on IPv6 where the
+        // target's `natt_udp6` is already fresh. Sent from the receiving socket
+        // (crucial on IPv6 because `udp_sockets` holds IPv4 sockets only).
         if let Some(a) = answer {
             let state = Arc::clone(&self.state);
-            let sock = self
-                .state
-                .udp_sockets
-                .get(&a.local_port)
-                .map(|s| Arc::clone(&s))
-                .unwrap_or_else(|| Arc::clone(&self.socket));
+            let sock = if a.to.is_ipv6() {
+                Arc::clone(&self.socket)
+            } else {
+                self.state
+                    .udp_sockets
+                    .get(&a.local_port)
+                    .map(|s| Arc::clone(&s))
+                    .unwrap_or_else(|| Arc::clone(&self.socket))
+            };
             tokio::spawn(async move {
                 let crate::server::lugdunum_natt::ForeignAnswer {
                     rx,
@@ -1004,9 +1009,29 @@ impl UdpServer {
                     ..
                 } = a;
                 let _guards = guards;
-                let wait = crate::server::holepunch::EXT_WAIT;
-                let fresh = matches!(tokio::time::timeout(wait, rx).await, Ok(Ok(())));
-                let key = match crate::server::lugdunum_natt::answer_packet(&state, &target, requester_crypt) {
+                let (fresh, maybe_packet) = match rx {
+                    Some(rx) => {
+                        let wait = crate::server::holepunch::EXT_WAIT;
+                        let fresh = matches!(tokio::time::timeout(wait, rx).await, Ok(Ok(())));
+                        (
+                            fresh,
+                            crate::server::lugdunum_natt::answer_packet(
+                                &state,
+                                &target,
+                                requester_crypt,
+                            ),
+                        )
+                    }
+                    None => (
+                        true,
+                        crate::server::lugdunum_natt::answer_packet_v6(
+                            &state,
+                            &target,
+                            requester_crypt,
+                        ),
+                    ),
+                };
+                let key = match maybe_packet {
                     Some(packet) => {
                         // The requester's only datagram: resent on 0x61's
                         // schedule, +1.2 s and +3 s (issue #40). The
@@ -1015,6 +1040,12 @@ impl UdpServer {
                         for wait_ms in [1200u64, 1800] {
                             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                             let _ = send_reply(&sock, &packet, to, Some(obf)).await;
+                        }
+                        if to.is_ipv6() {
+                            *state
+                                .block_stats
+                                .entry("foreign_natcb_answered_v6".to_string())
+                                .or_insert(0) += 1;
                         }
                         if fresh {
                             "foreign_natcb_answered_fresh"
@@ -2577,6 +2608,18 @@ impl UdpServer {
             out.put_u16_le(value.len() as u16);
             out.put_slice(value.as_bytes());
         }
+        fn write_old_hash_tag(out: &mut BytesMut, name_byte: u8, value: &[u8; 16]) {
+            out.put_u8(0x01);
+            out.put_u16_le(1);
+            out.put_u8(name_byte);
+            out.put_slice(value);
+        }
+        fn write_old_u8_tag(out: &mut BytesMut, name_byte: u8, value: u8) {
+            out.put_u8(0x09);
+            out.put_u16_le(1);
+            out.put_u8(name_byte);
+            out.put_u8(value);
+        }
 
         let challenge = if payload.len() >= 4 {
             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
@@ -2626,14 +2669,41 @@ impl UdpServer {
 
         if is_new_format_request {
             // ─── NEW FORMAT ONLY (taglist with version; parsed by tag name) ──────
+            // When cross-server IPv6 NAT callback is ready (issue #70), also
+            // advertise ST_IPV6 (0xAE) and ST_NATT_IPV6 (0xA7) with bits
+            // 0x01 | 0x02 | 0x04 so unlogged-in requesters can discover it.
+            let foreign_v6_ip = (crate::server::lugdunum_natt::foreign_enabled(&live)
+                && live.network.ipv6_enabled
+                && self
+                    .state
+                    .ipv6_udp_obf_bound
+                    .load(std::sync::atomic::Ordering::Acquire))
+            .then(|| {
+                live.network
+                    .this_ip6
+                    .parse::<std::net::Ipv6Addr>()
+                    .ok()
+                    .filter(|a| crate::server::login::is_publishable_ipv6(*a))
+            })
+            .flatten();
             let mut new_pkt = BytesMut::new();
             new_pkt.put_u8(PROTO_EDONKEY);
             new_pkt.put_u8(OP_SERVER_DESC_RES);
             new_pkt.put_u32_le(challenge); // echo the exact challenge
-            new_pkt.put_u32_le(3u32); // tag_count
+            new_pkt.put_u32_le(if foreign_v6_ip.is_some() { 5u32 } else { 3u32 }); // tag_count
             write_old_str_tag(&mut new_pkt, ST_SERVERNAME, &name);
             write_old_str_tag(&mut new_pkt, ST_DESCRIPTION, &desc);
             write_old_str_tag(&mut new_pkt, ST_VERSION, &version_str);
+            if let Some(ip6) = foreign_v6_ip {
+                write_old_hash_tag(&mut new_pkt, crate::server::login::ST_IPV6, &ip6.octets());
+                write_old_u8_tag(
+                    &mut new_pkt,
+                    crate::server::login::ST_NATT_IPV6,
+                    crate::server::login::NATT_IPV6_KEEPALIVE
+                        | crate::server::login::NATT_IPV6_OBFUSCATED
+                        | crate::server::login::NATT_IPV6_FOREIGN,
+                );
+            }
             self.reply(&new_pkt, peer, obf).await?;
         } else {
             // ─── OLD FORMAT ONLY (legacy clients: <name_len><name><desc_len><desc>)
@@ -3794,6 +3864,211 @@ mod registration_tests {
 
         h_ping.abort();
         h_obf.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_desc_res_announces_ipv6_foreign_tags_when_ready() {
+        use crate::proto::tags::{read_tag_list, TagValue};
+        use crate::server::login::{
+            NATT_IPV6_FOREIGN, NATT_IPV6_KEEPALIVE, NATT_IPV6_OBFUSCATED, ST_IPV6, ST_NATT_IPV6,
+        };
+
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let state = Arc::new(ServerState::for_test());
+        let pub_ip6: std::net::Ipv6Addr = "2001:db8:42::1".parse().unwrap();
+        let mut cfg = (**state.live_cfg.load()).clone();
+        cfg.network.ipv6_enabled = true;
+        cfg.network.this_ip6 = pub_ip6.to_string();
+        cfg.network.lugdunum_natt = true;
+        cfg.network.holepunch_extension = true;
+        cfg.network.holepunch_foreign = true;
+        state.live_cfg.store(Arc::new(cfg.clone()));
+        state
+            .ipv6_udp_obf_bound
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let srv = UdpServer {
+            cfg: Arc::new(cfg.clone()),
+            state: Arc::clone(&state),
+            socket: srv_sock,
+            seckey: [0; 16],
+        };
+
+        let challenge: u32 = 0x1234_F0FF; // new-format request marker
+        async fn ask(
+            srv: &UdpServer,
+            client: &UdpSocket,
+            challenge: u32,
+            client_addr: SocketAddr,
+        ) -> (u32, Vec<crate::proto::Tag>) {
+            let mut buf = [0u8; 512];
+            srv.handle_server_desc(&challenge.to_le_bytes(), client_addr, None)
+                .await
+                .unwrap();
+            let (n, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf[..2], &[PROTO_EDONKEY, OP_SERVER_DESC_RES]);
+            assert_eq!(u32::from_le_bytes(buf[2..6].try_into().unwrap()), challenge);
+            let count = u32::from_le_bytes(buf[6..10].try_into().unwrap());
+            let mut cur = &buf[10..n];
+            (count, read_tag_list(&mut cur, count))
+        }
+
+        // Ready: 5 tags including ST_IPV6 and ST_NATT_IPV6 == 0x07.
+        let (count, tags) = ask(&srv, &client, challenge, client_addr).await;
+        assert_eq!(count, 5);
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_IPV6)
+                && matches!(&t.value, TagValue::Blob(b) if b.as_slice() == pub_ip6.octets())
+        }));
+        assert!(tags.iter().any(|t| {
+            t.name.as_byte() == Some(ST_NATT_IPV6)
+                && matches!(
+                    t.value,
+                    TagValue::U8(b)
+                        if b == (NATT_IPV6_KEEPALIVE | NATT_IPV6_OBFUSCATED | NATT_IPV6_FOREIGN)
+                )
+        }));
+
+        // Not ready when ipv6_udp_obf_bound is false -> 3 tags only.
+        state
+            .ipv6_udp_obf_bound
+            .store(false, std::sync::atomic::Ordering::Release);
+        let (count, tags) = ask(&srv, &client, challenge, client_addr).await;
+        assert_eq!(count, 3);
+        assert!(tags.iter().all(|t| t.name.as_byte() != Some(ST_NATT_IPV6)));
+
+        // Not ready when holepunch_foreign is false -> 3 tags only.
+        state
+            .ipv6_udp_obf_bound
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut cfg_off = cfg.clone();
+        cfg_off.network.holepunch_foreign = false;
+        state.live_cfg.store(Arc::new(cfg_off));
+        let (count, _) = ask(&srv, &client, challenge, client_addr).await;
+        assert_eq!(count, 3);
+
+        // Not ready when this_ip6 is unpublishable -> 3 tags only.
+        let mut cfg_bad = cfg;
+        cfg_bad.network.this_ip6 = "::1".to_string();
+        state.live_cfg.store(Arc::new(cfg_bad));
+        let (count, _) = ask(&srv, &client, challenge, client_addr).await;
+        assert_eq!(count, 3);
+        let _ = srv_addr;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn foreign_natcb_v6_end_to_end_over_ipv6_udp() {
+        use crate::proto::server_obfuscation::{
+            decode_with_obfbyte, encode_with_obfbyte, ip_obfuscate_addr,
+        };
+        use crate::server::lugdunum_natt::{
+            FOREIGN_V6_PEER_ID, OP_NAT_CALLBACK_REQUEST, OP_NAT_CALLBACK_UDP, SRVCAP_NATTRAVERSAL,
+        };
+
+        let seckey = [0x99u8; 16];
+        let obf_sock = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let obf_addr = obf_sock.local_addr().unwrap();
+
+        let state = Arc::new(ServerState::for_test());
+        let mut cfg = (**state.live_cfg.load()).clone();
+        cfg.network.tcp_port = obf_addr.port().wrapping_sub(14);
+        cfg.network.lugdunum_natt = true;
+        cfg.network.holepunch_extension = true;
+        cfg.network.holepunch_foreign = true;
+        cfg.network.ipv6_enabled = true;
+        let cfg = Arc::new(cfg);
+        state.live_cfg.store(Arc::clone(&cfg));
+
+        let target_hash = [0xBBu8; 16];
+        let req_hash = [0xAAu8; 16];
+        let target_id = 13u32;
+        let target_ip6: std::net::Ipv6Addr = "2001:db8:cafe::7".parse().unwrap();
+        let mut target_rx = state.register_test_client_at(
+            target_hash,
+            target_id,
+            false,
+            4672,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9)),
+        );
+        state.clients.get_mut(&target_hash).unwrap().server_flags =
+            SRVCAP_NATTRAVERSAL | crate::proto::opcodes::SRVFLG_HOLEPUNCH_EXT | 0xE00;
+        state
+            .natt_udp6
+            .insert(target_hash, (target_ip6, 51234, std::time::Instant::now()));
+
+        let srv = UdpServer {
+            cfg: Arc::clone(&cfg),
+            state: Arc::clone(&state),
+            socket: obf_sock,
+            seckey,
+        };
+        let handle = tokio::spawn(async move { srv.run().await });
+
+        let req_sock = UdpSocket::bind("[::1]:0").await.unwrap();
+        let req_port = req_sock.local_addr().unwrap().port();
+        let key = ip_obfuscate_addr(&seckey, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+
+        // 25-byte foreign 0xA6 request: <target_id 4><0 4><crypt 1><hash 16>
+        let mut inner = vec![PROTO_EDONKEY, OP_NAT_CALLBACK_REQUEST];
+        inner.extend_from_slice(&target_id.to_le_bytes());
+        inner.extend_from_slice(&0u32.to_le_bytes());
+        inner.push(0x07);
+        inner.extend_from_slice(&req_hash);
+        let wire = encode_with_obfbyte(&inner, key, 1234, 0x6b);
+        req_sock.send_to(&wire, obf_addr).await.unwrap();
+
+        // Target gets 54-byte 0x61 wake on TCP with role=1 and peer_id=0xFFFFFFFF.
+        let wake = tokio::time::timeout(std::time::Duration::from_secs(2), target_rx.recv())
+            .await
+            .expect("target wake timeout")
+            .expect("target channel open");
+        assert_eq!(wake.opcode, crate::proto::opcodes::OP_LOWID_HOLEPUNCH_INFO);
+        assert_eq!(wake.payload.len(), crate::server::holepunch::INFO_V6_LEN);
+        assert_eq!(&wake.payload[8..24], &req_hash);
+        assert_eq!(wake.payload[24], 1);
+        assert_eq!(
+            u32::from_le_bytes(wake.payload[25..29].try_into().unwrap()),
+            FOREIGN_V6_PEER_ID
+        );
+        assert_eq!(wake.payload[29], 0x07);
+        assert_eq!(&wake.payload[36..52], &std::net::Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(
+            u16::from_le_bytes(wake.payload[52..54].try_into().unwrap()),
+            req_port
+        );
+
+        // Requester immediately gets 0xA5-obfuscated 47-byte 0xA7 from the same IPv6 socket.
+        let mut buf = [0u8; 256];
+        let (n, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            req_sock.recv_from(&mut buf),
+        )
+        .await
+        .expect("foreign IPv6 0xA7 reply timeout")
+        .unwrap();
+        assert_eq!(from, obf_addr);
+        let ans = decode_with_obfbyte(&buf[..n], key, 0xa5)
+            .expect("reply must decrypt with requester /64 key + 0xA5");
+        assert_eq!(ans.len(), 2 + 45);
+        assert_eq!(&ans[0..2], &[PROTO_EDONKEY, OP_NAT_CALLBACK_UDP]);
+        assert_eq!(&ans[2..8], &[0; 6]);
+        assert_eq!(u32::from_le_bytes(ans[8..12].try_into().unwrap()), target_id);
+        assert_eq!(ans[12], 0x07 | 0x80);
+        assert_eq!(&ans[13..29], &target_hash);
+        assert_eq!(&ans[29..45], &target_ip6.octets());
+        assert_eq!(u16::from_le_bytes(ans[45..47].try_into().unwrap()), 51234);
+
+        handle.abort();
     }
 }
 
