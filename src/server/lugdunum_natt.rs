@@ -610,6 +610,10 @@ fn handle_foreign_v6(
         }
         w.push_back(now);
     }
+    let target_natt_ip =
+        crate::server::holepunch::natt_ip(state, &target.user_hash, target.ip);
+    let target_own =
+        crate::server::holepunch::own_udp_endpoint(state, &target.user_hash, target_natt_ip);
     let wake_frame = crate::server::holepunch::build_info(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         0,
@@ -618,7 +622,7 @@ fn handle_foreign_v6(
         1,
         FOREIGN_V6_PEER_ID,
         Some(requester_crypt),
-        None,
+        target_own,
         Some((req_v6, peer.port())),
     );
     let mut pseudo = req_v6.octets();
@@ -1318,6 +1322,37 @@ mod tests {
         assert_eq!(&pkt[13..29], &[0xB; 16]);
         assert_eq!(&pkt[29..45], &tgt_ip6.octets());
         assert_eq!(u16::from_le_bytes(pkt[45..47].try_into().unwrap()), 51234);
+    }
+
+    #[test]
+    fn foreign_ipv6_wake_fills_own_udp_endpoint_when_fresh() {
+        let s = st();
+        let req_hash = [0xA; 16];
+        let tgt_ip6: std::net::Ipv6Addr = "2001:db8:cafe::42".parse().unwrap();
+        let req_ip6: std::net::Ipv6Addr = "2001:db8:beef::99".parse().unwrap();
+        let req_peer = SocketAddr::new(IpAddr::V6(req_ip6), 41234);
+        let _tgt = client(&s, 0xB, 13, [9, 9, 9, 9], EXT | 0xE00);
+        s.natt_udp6.insert([0xB; 16], (tgt_ip6, 51234, Instant::now()));
+        s.natt_udp_ip
+            .insert([0xB; 16], IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        s.natt_udp_ports.insert([0xB; 16], (45678, Instant::now()));
+
+        let (f, _) =
+            handle(&s, &foreign_with_hash(13, 0x07, &req_hash), req_peer, KEY, 6096).unwrap();
+        let Forward::Tcp { frame, .. } = f else {
+            panic!("{f:?}");
+        };
+        assert_eq!(frame.payload.len(), crate::server::holepunch::INFO_V6_LEN);
+        assert_eq!(&frame.payload[30..34], &[203, 0, 113, 7]);
+        assert_eq!(
+            u16::from_le_bytes(frame.payload[34..36].try_into().unwrap()),
+            45678
+        );
+        assert_eq!(&frame.payload[36..52], &req_ip6.octets());
+        assert_eq!(
+            u16::from_le_bytes(frame.payload[52..54].try_into().unwrap()),
+            41234
+        );
     }
 
     #[test]

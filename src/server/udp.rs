@@ -1085,7 +1085,7 @@ impl UdpServer {
                 OP_GLOB_SEARCHREQ | OP_GLOB_SEARCHREQ2 | OP_GLOB_SEARCHREQ3 => SEARCH,
                 OP_GLOB_GETSOURCES => (payload.len() / 16).clamp(1, 64) as u32 * PER_SOURCE_HASH,
                 OP_GLOB_GETSOURCES2 => (payload.len() / 20).clamp(1, 64) as u32 * PER_SOURCE_HASH,
-                0xA0 | 0xA1 => SERVER_LIST,
+                0xA0 | 0xA1 | 0xA4 => SERVER_LIST,
                 _ => 0,
             };
             if extra > 0 && !self.state.admission.udp_admit(peer.ip(), extra) {
@@ -1409,6 +1409,25 @@ impl UdpServer {
                     // only send if we have servers
                     self.reply(&data, peer, obf).await?;
                     debug!(ip = %peer.ip(), "server_list_req(0xA0): registered + sent list");
+                }
+                Ok(())
+            }
+            // SERVER_LIST_REQ2 (0xA4): standalone list-only request with an empty
+            // payload (issue #73). Returns the same verified server list as 0xA0
+            // without calling note_server_registration or probing the requester.
+            0xA4 => {
+                if !payload.is_empty() {
+                    debug!(
+                        ip = %peer.ip(),
+                        len = payload.len(),
+                        "server_list_req2(0xA4): non-empty payload — dropping"
+                    );
+                    return Ok(());
+                }
+                let data = crate::server::gossip::build_server_list_res(&self.state).await;
+                if data.len() > 3 {
+                    self.reply(&data, peer, obf).await?;
+                    debug!(ip = %peer.ip(), "server_list_req2(0xA4): sent list");
                 }
                 Ok(())
             }
@@ -4067,6 +4086,135 @@ mod registration_tests {
         assert_eq!(&ans[13..29], &target_hash);
         assert_eq!(&ans[29..45], &target_ip6.octets());
         assert_eq!(u16::from_le_bytes(ans[45..47].try_into().unwrap()), 51234);
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_list_req2_0x_a4_returns_verified_list_without_registering() {
+        use crate::proto::server_obfuscation::{
+            decode_with_obfbyte, encode_with_obfbyte, ip_obfuscate_addr,
+        };
+        use std::net::SocketAddrV4;
+
+        let seckey = [0x42u8; 16];
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+
+        let state = Arc::new(ServerState::for_test());
+        let cfg = Arc::clone(&state.live_cfg.load());
+
+        let verified: SocketAddrV4 = "198.51.100.10:4661".parse().unwrap();
+        let unverified: SocketAddrV4 = "198.51.100.20:4661".parse().unwrap();
+        {
+            let mut list = state.server_list.write().await;
+            list.push(verified);
+            list.push(unverified);
+        }
+        state
+            .verified_sockets
+            .insert(verified, std::time::Instant::now());
+
+        let srv = UdpServer {
+            cfg,
+            state: Arc::clone(&state),
+            socket: srv_sock,
+            seckey,
+        };
+        let handle = tokio::spawn(async move { srv.run().await });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut expected = vec![PROTO_EDONKEY, 0xA1, 1];
+        expected.extend_from_slice(&verified.ip().octets());
+        expected.extend_from_slice(&verified.port().to_le_bytes());
+
+        // 1. Plain empty 0xA4 (no prior 0xA0) returns only verified entries and does not register.
+        client.send_to(&[PROTO_EDONKEY, 0xA4], srv_addr).await.unwrap();
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("plain 0xA4 reply timeout")
+        .unwrap();
+        assert_eq!(&buf[..n], expected.as_slice());
+        assert!(state.pending_registrations.is_empty());
+        assert!(state.block_stats.get("gossip_registration_probed").is_none());
+        assert!(state.block_stats.get("gossip_registration_refused").is_none());
+
+        // 2. Non-empty 0xA4 is dropped with no reply and no registration state change.
+        client
+            .send_to(&[PROTO_EDONKEY, 0xA4, 0x00], srv_addr)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                client.recv_from(&mut buf),
+            )
+            .await
+            .is_err(),
+            "non-empty 0xA4 must not be answered"
+        );
+        assert!(state.pending_registrations.is_empty());
+        assert!(state.block_stats.get("gossip_registration_probed").is_none());
+        assert!(state.block_stats.get("gossip_registration_refused").is_none());
+
+        // 3. Obfuscated empty 0xA4 mirrors obfuscation and does not register.
+        let key = ip_obfuscate_addr(&seckey, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let wire = encode_with_obfbyte(&[PROTO_EDONKEY, 0xA4], key, 42, 0x6b);
+        client.send_to(&wire, srv_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("obfuscated 0xA4 reply timeout")
+        .unwrap();
+        let decoded = decode_with_obfbyte(&buf[..n], key, 0xa5)
+            .expect("0xA4 reply must decrypt with requester key + 0xA5");
+        assert_eq!(decoded, expected);
+        assert!(state.pending_registrations.is_empty());
+        assert!(state.block_stats.get("gossip_registration_probed").is_none());
+        assert!(state.block_stats.get("gossip_registration_refused").is_none());
+
+        // 4. Empty verified list sends no reply.
+        state.verified_sockets.clear();
+        client.send_to(&[PROTO_EDONKEY, 0xA4], srv_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                client.recv_from(&mut buf),
+            )
+            .await
+            .is_err(),
+            "0xA4 with no verified servers must not reply"
+        );
+
+        // 5. Control: 0xA0 still returns the verified list AND runs note_server_registration.
+        state
+            .verified_sockets
+            .insert(verified, std::time::Instant::now());
+        let mut req_a0 = vec![PROTO_EDONKEY, 0xA0];
+        req_a0.extend_from_slice(&[127, 0, 0, 1]);
+        req_a0.extend_from_slice(&4661u16.to_le_bytes());
+        client.send_to(&req_a0, srv_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("control 0xA0 reply timeout")
+        .unwrap();
+        assert_eq!(&buf[..n], expected.as_slice());
+        assert_eq!(
+            state
+                .block_stats
+                .get("gossip_registration_refused")
+                .map(|v| *v),
+            Some(1)
+        );
 
         handle.abort();
     }

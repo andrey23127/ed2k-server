@@ -831,18 +831,25 @@ fn file_type_matches(name_lower: &str, type_value: &str) -> bool {
     };
 
     // Extension sets per eD2k file-type category.
-    let set: &[&str] = match type_value {
-        "audio" => AUDIO_EXT,
-        "video" => VIDEO_EXT,
-        "image" => IMAGE_EXT,
-        "pro" => PROGRAM_EXT,
-        "doc" => DOCUMENT_EXT,
-        "arc" => ARCHIVE_EXT,
-        "iso" => CDIMAGE_EXT,
+    match type_value {
+        "audio" => AUDIO_EXT.contains(&ext),
+        "video" => VIDEO_EXT.contains(&ext),
+        "image" => IMAGE_EXT.contains(&ext),
+        // Stock eMule and aMule send FT_FILETYPE = "Pro" for simple Archive
+        // and CD-Image searches as well as Programs, then refine by filename
+        // client-side (issue #71). Explicit "arc"/"iso" filters and numeric
+        // ed2k_file_type_id() stay narrow.
+        "pro" => {
+            PROGRAM_EXT.contains(&ext)
+                || ARCHIVE_EXT.contains(&ext)
+                || CDIMAGE_EXT.contains(&ext)
+        }
+        "doc" => DOCUMENT_EXT.contains(&ext),
+        "arc" => ARCHIVE_EXT.contains(&ext),
+        "iso" => CDIMAGE_EXT.contains(&ext),
         // Unknown category — don't filter the file out.
-        _ => return true,
-    };
-    set.contains(&ext)
+        _ => true,
+    }
 }
 
 /// One (already folded) query word against a folded name.
@@ -1492,6 +1499,35 @@ mod filetype_tests {
         assert!(!file_type_matches("noextension", "video"));
         // Unknown category is permissive
         assert!(file_type_matches("whatever.xyz", "unknowncat"));
+    }
+
+    #[test]
+    fn pro_filter_includes_programs_archives_and_cd_images_issue_71() {
+        use ed2k_file_type as t;
+        for name in ["sample.exe", "sample.zip", "sample.7z", "sample.iso"] {
+            assert!(file_type_matches(name, "pro"), "{name} should match pro");
+        }
+        for name in ["sample.txt", "sample.mp3", "sample.avi", "sample.png"] {
+            assert!(
+                !file_type_matches(name, "pro"),
+                "{name} should not match pro"
+            );
+        }
+        // Explicit "arc" and "iso" filters stay narrow.
+        assert!(file_type_matches("sample.zip", "arc"));
+        assert!(file_type_matches("sample.7z", "arc"));
+        assert!(!file_type_matches("sample.exe", "arc"));
+        assert!(!file_type_matches("sample.iso", "arc"));
+
+        assert!(file_type_matches("sample.iso", "iso"));
+        assert!(!file_type_matches("sample.exe", "iso"));
+        assert!(!file_type_matches("sample.zip", "iso"));
+
+        // Numeric result classification stays specific.
+        assert_eq!(ed2k_file_type_id("sample.exe"), t::PROGRAM);
+        assert_eq!(ed2k_file_type_id("sample.zip"), t::ARCHIVE);
+        assert_eq!(ed2k_file_type_id("sample.7z"), t::ARCHIVE);
+        assert_eq!(ed2k_file_type_id("sample.iso"), t::CDIMAGE);
     }
 
     #[test]

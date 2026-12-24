@@ -1292,7 +1292,7 @@ async fn dispatch(
             };
             match SearchRequest::parse(&frame.payload) {
                 Ok(req) => {
-                    use crate::server::search::{build_search_result_page, search_page_size};
+                    use crate::server::search::take_search_result_page;
                     // Run the search off the runtime, in a bounded lane
                     // (admission.max_search_jobs / max_queued_tcp_searches,
                     // issue #25). No job within tcp_search_wait_ms → an empty
@@ -1306,18 +1306,14 @@ async fn dispatch(
                         }
                         None => Vec::new(),
                     };
-                    let mut all = all;
                     state.note_activity(peer.ip(), crate::server::activity::Kind::TcpSearch, &[], true);
                     state.note_activity_results(peer.ip(), all.len());
                     // Keep the full result set in this connection's pending
-                    // buffer.
-                    let first_len = all.len().min(search_page_size(state));
-                    let first_page: Vec<_> = all.drain(..first_len).collect();
-                    let has_more = !all.is_empty();
+                    // buffer, then drain one page bounded by both record cap
+                    // and the 250,000-byte uncompressed limit (issue #72).
                     *pending_search = all; // remainder for QUERY_MORE_RESULT
-                    framed
-                        .send(build_search_result_page(state, &first_page, has_more))
-                        .await?;
+                    let frame = take_search_result_page(state, pending_search);
+                    framed.send(frame).await?;
                 }
                 Err(e) => {
                     if crate::proto::search::is_over_budget(&e) {
@@ -1531,7 +1527,7 @@ async fn dispatch(
         OP_QUERY_MORE_RESULT => {
             // Client wants the next page of the last search. Drain another
             // page from this connection's pending buffer.
-            use crate::server::search::{build_search_result_page, search_page_size};
+            use crate::server::search::take_search_result_page;
             state.note_activity(peer.ip(), crate::server::activity::Kind::TcpMore, &[], true);
             if pending_search.is_empty() {
                 // Nothing buffered — reply with an empty, "no more" result
@@ -1541,14 +1537,13 @@ async fn dispatch(
                 p.put_u8(0u8);
                 framed.send(Frame::new(OP_SEARCHRESULT, p.to_vec())).await?;
             } else {
-                let n = pending_search.len().min(search_page_size(state));
-                let page: Vec<_> = pending_search.drain(..n).collect();
+                let before = pending_search.len();
+                let frame = take_search_result_page(state, pending_search);
+                let sent = before - pending_search.len();
                 let has_more = !pending_search.is_empty();
-                debug!(ip = %peer.ip(), page = page.len(), has_more,
+                debug!(ip = %peer.ip(), page = sent, has_more,
                        "QUERY_MORE_RESULT — sending next page");
-                framed
-                    .send(build_search_result_page(state, &page, has_more))
-                    .await?;
+                framed.send(frame).await?;
             }
         }
 

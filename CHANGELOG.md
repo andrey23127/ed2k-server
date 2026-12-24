@@ -11,10 +11,12 @@ Earlier releases are described in their release commit messages.
   hash required) toward LowID targets with a fresh `natt_udp6` slot.
 - **Zero-change target wake & immediate answer:** Targets are woken with the
   existing 54-byte `OP_LOWID_HOLEPUNCH_INFO` (`0x61`, `role = 1`,
-  `peer_id = 0xFFFFFFFF`, zeroed IPv4 fields, requester's IPv6 endpoint at
-  offset 36), avoiding any new `CT_SERVER_FLAGS` bit or `0x37` form. The server
-  immediately sends (and resends at +1.2 s / +3.0 s) the 45-byte `0xA7` IPv6
-  answer (`answer_packet_v6`) from the receiving IPv6 socket.
+  `peer_id = 0xFFFFFFFF`, zeroed IPv4 peer fields, target's `own_*` populated
+  from `own_udp_endpoint` when fresh and zeroed otherwise, requester's IPv6
+  endpoint at offset 36), avoiding any new `CT_SERVER_FLAGS` bit or `0x37`
+  form. The server immediately sends (and resends at +1.2 s / +3.0 s) the
+  45-byte `0xA7` IPv6 answer (`answer_packet_v6`) from the receiving IPv6
+  socket.
 - **Discovery in `0xA3` and `ST_NATT_IPV6`:** New-format `OP_SERVER_DESC_RES`
   (`0xA3`) appends `ST_IPV6` (`0xAE`) and `ST_NATT_IPV6` (`0xA7`, bit `0x04`
   `NATT_IPV6_FOREIGN`, yielding `0x07`) when `holepunch_foreign`,
@@ -24,6 +26,27 @@ Earlier releases are described in their release commit messages.
   prefix in `natcb_foreign_sources`, distinct targets are capped at `60` per
   `/48` prefix in the new `natcb_foreign_targets_v6` table (swept periodically
   in `main.rs`), and the per-target `6/min` wake cap is shared with IPv4.
+
+### Search compatibility & UDP discovery fixes (issues #71, #72, #73)
+
+- **`FT_FILETYPE = "Pro"` includes archives and CD-images (issue #71):**
+  `file_type_matches()` now matches `"pro"` against the union of
+  `PROGRAM_EXT`, `ARCHIVE_EXT`, and `CDIMAGE_EXT`, matching stock eMule and
+  aMule simple searches for Archive and CD-Image categories. Explicit `"arc"`
+  and `"iso"` filters and numeric `ed2k_file_type_id()` result tags remain
+  unchanged.
+- **250,000-byte TCP search page budget (issue #72):** Added
+  `MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES` (`250_000`) and
+  `take_search_result_page()`, used by both `OP_SEARCHREQUEST` and
+  `OP_QUERY_MORE_RESULT`. Pages stop at both `search_page_size(state)` and the
+  uncompressed payload budget (counting the 4-byte count and 1-byte `has_more`
+  trailer), keeping packed (`0xD4`) pages within eMule/aMule's
+  `UnPackPacket(250000)` cap.
+- **Standalone UDP `OP_SERVER_LIST_REQ2` (`0xA4`) (issue #73):** `udp.rs` now
+  handles empty `0xA4` packets under `udp_cost::SERVER_LIST` by returning the
+  verified peer list from `build_server_list_res()` (plain or obfuscated)
+  without calling `note_server_registration`. Non-empty `0xA4` payloads are
+  dropped.
 
 ## 0.9.91
 

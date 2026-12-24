@@ -473,6 +473,12 @@ pub fn handle_search(
 /// pages, and at any ordinary cap it never applies at all.
 const SEARCH_PAGE_HARD_MAX: usize = 2_000;
 
+/// Maximum uncompressed OP_SEARCHRESULT payload size (bytes before the
+/// 6-byte frame header). Stock eMule and aMule call `UnPackPacket(250000)`
+/// on packed (`0xD4`) TCP search frames and drop pages that unpack larger
+/// (issue #72).
+pub const MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES: usize = 250_000;
+
 /// Records per SEARCHRESULT frame.
 ///
 /// ⚠ THIS MUST FOLLOW `limits.max_search_results`, NOT BE A CONSTANT OF ITS
@@ -487,6 +493,104 @@ const SEARCH_PAGE_HARD_MAX: usize = 2_000;
 /// what the reference does and what a client expects.
 pub fn search_page_size(state: &ServerState) -> usize {
     (state.live_cfg.load().limits.max_search_results as usize).clamp(1, SEARCH_PAGE_HARD_MAX)
+}
+
+fn encode_search_result_record(
+    state: &ServerState,
+    file: &crate::state::file_id::FileRecord,
+    payload: &mut BytesMut,
+) {
+    payload.put_slice(&file.hash);
+
+    // The source eMule keeps from this result: chosen and encoded as
+    // GETSOURCES does (issue #27) — HighID address or LowID low id, 0/0
+    // when no connected source qualifies.
+    let (id, port) = state.search_result_source(&file.sources);
+    payload.put_u32_le(id);
+    payload.put_u16_le(port);
+
+    // Tags: filename, size_lo, optional size_hi (files >4 GiB), sources,
+    // complete sources.
+    let size_lo = file.size as u32;
+    let size_hi = (file.size >> 32) as u32;
+    let mut tags = vec![
+        Tag::byte(FT_FILENAME, TagValue::String(file.name().to_string())),
+        Tag::byte(FT_FILESIZE, TagValue::uint(size_lo)),
+    ];
+    if size_hi > 0 {
+        tags.push(Tag::byte(FT_FILESIZE_HI, TagValue::uint(size_hi)));
+    }
+    tags.push(Tag::byte(
+        FT_SOURCES,
+        TagValue::uint(file.sources.len() as u32),
+    ));
+    tags.push(Tag::byte(
+        FT_COMPLETE_SOURCES,
+        TagValue::uint(file.complete_source_count()),
+    ));
+    // FT_FILETYPE as an INTEGER — what the SRV_TCPFLG_TYPETAGINTEGER
+    // capability bit (0x0080) promises, and what eserver 17.6+ emits.
+    //
+    // The bit was advertised for a long time while no type tag was sent at
+    // all, in either form. Clients that filter by type therefore had nothing
+    // to filter on and had to guess from the extension themselves.
+    //
+    // Only sent when the extension actually classifies: ANY (0) means "no
+    // opinion", and a client filtering by type would read a literal 0 as a
+    // category that matches nothing.
+    let ftype = crate::proto::search::ed2k_file_type_id(&file.name().to_lowercase());
+    if ftype != crate::proto::search::ed2k_file_type::ANY {
+        tags.push(Tag::byte(FT_FILETYPE, TagValue::uint(ftype)));
+    }
+    push_media_tags(state, &file.hash, &mut tags);
+
+    write_tag_list(payload, &tags);
+}
+
+/// Drain the next SEARCHRESULT frame from `pending`, bounded by both
+/// `search_page_size(state)` and `MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES` (issue #72).
+///
+/// The first record that would push the uncompressed payload (4-byte count +
+/// encoded records + 1-byte `has_more` flag) past the budget stays in `pending`
+/// for the next `OP_QUERY_MORE_RESULT`.
+pub fn take_search_result_page(
+    state: &ServerState,
+    pending: &mut Vec<crate::state::file_id::FileRecord>,
+) -> Frame {
+    take_search_result_page_with_limits(
+        state,
+        pending,
+        search_page_size(state),
+        MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn take_search_result_page_with_limits(
+    state: &ServerState,
+    pending: &mut Vec<crate::state::file_id::FileRecord>,
+    max_records: usize,
+    max_uncompressed_bytes: usize,
+) -> Frame {
+    let mut payload = BytesMut::new();
+    payload.put_u32_le(0u32);
+
+    let mut rec = BytesMut::new();
+    let mut taken = 0usize;
+    for file in pending.iter().take(max_records) {
+        rec.clear();
+        encode_search_result_record(state, file, &mut rec);
+        if taken > 0 && payload.len() + rec.len() + 1 > max_uncompressed_bytes {
+            break;
+        }
+        payload.extend_from_slice(&rec);
+        taken += 1;
+    }
+
+    pending.drain(..taken);
+    payload[0..4].copy_from_slice(&(taken as u32).to_le_bytes());
+    payload.put_u8(if pending.is_empty() { 0 } else { 1 });
+
+    Frame::new(OP_SEARCHRESULT, payload.to_vec())
 }
 
 /// Build one SEARCHRESULT frame for a page of results, and report whether
@@ -504,51 +608,7 @@ pub fn build_search_result_page(
     payload.put_u32_le(page.len() as u32);
 
     for file in page {
-        payload.put_slice(&file.hash);
-
-        // The source eMule keeps from this result: chosen and encoded as
-        // GETSOURCES does (issue #27) — HighID address or LowID low id, 0/0
-        // when no connected source qualifies.
-        let (id, port) = state.search_result_source(&file.sources);
-        payload.put_u32_le(id);
-        payload.put_u16_le(port);
-
-        // Tags: filename, size_lo, optional size_hi (files >4 GiB), sources,
-        // complete sources.
-        let size_lo = file.size as u32;
-        let size_hi = (file.size >> 32) as u32;
-        let mut tags = vec![
-            Tag::byte(FT_FILENAME, TagValue::String(file.name().to_string())),
-            Tag::byte(FT_FILESIZE, TagValue::uint(size_lo)),
-        ];
-        if size_hi > 0 {
-            tags.push(Tag::byte(FT_FILESIZE_HI, TagValue::uint(size_hi)));
-        }
-        tags.push(Tag::byte(
-            FT_SOURCES,
-            TagValue::uint(file.sources.len() as u32),
-        ));
-        tags.push(Tag::byte(
-            FT_COMPLETE_SOURCES,
-            TagValue::uint(file.complete_source_count()),
-        ));
-        // FT_FILETYPE as an INTEGER — what the SRV_TCPFLG_TYPETAGINTEGER
-        // capability bit (0x0080) promises, and what eserver 17.6+ emits.
-        //
-        // The bit was advertised for a long time while no type tag was sent at
-        // all, in either form. Clients that filter by type therefore had nothing
-        // to filter on and had to guess from the extension themselves.
-        //
-        // Only sent when the extension actually classifies: ANY (0) means "no
-        // opinion", and a client filtering by type would read a literal 0 as a
-        // category that matches nothing.
-        let ftype = crate::proto::search::ed2k_file_type_id(&file.name().to_lowercase());
-        if ftype != crate::proto::search::ed2k_file_type::ANY {
-            tags.push(Tag::byte(FT_FILETYPE, TagValue::uint(ftype)));
-        }
-        push_media_tags(state, &file.hash, &mut tags);
-
-        write_tag_list(&mut payload, &tags);
+        encode_search_result_record(state, file, &mut payload);
     }
 
     // Trailing byte: 1 = "more results available, send QUERY_MORE_RESULT".
@@ -770,6 +830,188 @@ mod pagination_and_largefile_tests {
         assert_eq!(f.payload.len(), 5);
         assert_eq!(&f.payload[..4], &[0, 0, 0, 0]);
         assert_eq!(f.payload[4], 0);
+    }
+
+    fn collect_page_hashes(payload: &[u8]) -> (Vec<[u8; 16]>, u8) {
+        let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let mut pos = 4usize;
+        let mut hashes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut h = [0u8; 16];
+            h.copy_from_slice(&payload[pos..pos + 16]);
+            hashes.push(h);
+            pos += 16 + 4 + 2; // hash + id + port
+            let tag_count = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let mut cur = &payload[pos..];
+            let before = cur.len();
+            let _ = crate::proto::tags::read_tag_list(&mut cur, tag_count as u32);
+            pos += before - cur.len();
+        }
+        assert_eq!(pos + 1, payload.len(), "trailing has_more byte expected");
+        (hashes, payload[pos])
+    }
+
+    #[test]
+    fn packed_search_pages_stay_within_250000_byte_budget_issue_72() {
+        use crate::proto::frame::Ed2kCodec;
+        use crate::proto::opcodes::PROTO_PACKED;
+        use std::io::Read;
+        use tokio_util::codec::Encoder;
+
+        let st = st();
+        let mut cfg = (**st.live_cfg.load()).clone();
+        cfg.limits.max_search_results = 2_000;
+        st.live_cfg.store(std::sync::Arc::new(cfg));
+
+        let mut pending: Vec<FileRecord> = (0u32..2_000)
+            .map(|i| {
+                let mut hash = [0u8; 16];
+                hash[0..4].copy_from_slice(&i.to_le_bytes());
+                let name = format!("{i:04}_{}.txt", "a".repeat(81)); // 90 ASCII bytes, Document
+                assert_eq!(name.len(), 90);
+                FileRecord::new(
+                    hash,
+                    1_000_000,
+                    &name,
+                    vec![src(1, Ipv4Addr::new(1, 2, 3, 4), true)].into(),
+                )
+            })
+            .collect();
+        let expected_hashes: Vec<[u8; 16]> = pending.iter().map(|r| r.hash).collect();
+
+        // First page stops before 250,000 bytes: 4 + 1851 * 135 + 1 = 249,890.
+        let page1 = take_search_result_page(&st, &mut pending);
+        assert_eq!(page1.payload.len(), 249_890);
+        assert!(page1.payload.len() <= MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES);
+        assert_eq!(pending.len(), 149);
+
+        let (h1, more1) = collect_page_hashes(&page1.payload);
+        assert_eq!(h1.len(), 1_851);
+        assert_eq!(more1, 1);
+
+        // Encoded wire frame is packed (0xD4) and unpacks within 250,000 bytes.
+        let mut codec = Ed2kCodec::new(1024 * 1024);
+        let mut wire = BytesMut::new();
+        codec.encode(page1.clone(), &mut wire).unwrap();
+        assert_eq!(wire[0], PROTO_PACKED);
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(&wire[6..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert!(decoded.len() <= MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES);
+        assert_eq!(decoded, page1.payload);
+
+        // Continuation page returns the remaining 149 records with has_more = 0.
+        let page2 = take_search_result_page(&st, &mut pending);
+        assert!(page2.payload.len() <= MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES);
+        assert!(pending.is_empty());
+
+        let (h2, more2) = collect_page_hashes(&page2.payload);
+        assert_eq!(h2.len(), 149);
+        assert_eq!(more2, 0);
+
+        let mut all_seen = h1;
+        all_seen.extend(h2);
+        assert_eq!(all_seen, expected_hashes);
+    }
+
+    #[test]
+    fn search_page_byte_budget_exact_boundary() {
+        let st = st();
+        let make_rec = |i: u8| {
+            FileRecord::new(
+                [i; 16],
+                1_000_000,
+                &format!("{i:02}_{}", "b".repeat(20)),
+                vec![src(1, Ipv4Addr::new(1, 2, 3, 4), true)].into(),
+            )
+        };
+        let recs = vec![make_rec(1), make_rec(2)];
+        let exact = build_search_result_page(&st, &recs, false).payload.len();
+
+        // Exact fit: both records on one page, has_more = 0.
+        let mut p_fit = recs.clone();
+        let f_fit = take_search_result_page_with_limits(&st, &mut p_fit, 10, exact);
+        let (h_fit, more_fit) = collect_page_hashes(&f_fit.payload);
+        assert_eq!(h_fit, vec![[1; 16], [2; 16]]);
+        assert_eq!(more_fit, 0);
+        assert!(p_fit.is_empty());
+
+        // One byte smaller: second record spills to the continuation page.
+        let mut p_split = recs;
+        let f1 = take_search_result_page_with_limits(&st, &mut p_split, 10, exact - 1);
+        let (h1, more1) = collect_page_hashes(&f1.payload);
+        assert_eq!(h1, vec![[1; 16]]);
+        assert_eq!(more1, 1);
+        assert_eq!(p_split.len(), 1);
+
+        let f2 = take_search_result_page_with_limits(&st, &mut p_split, 10, exact - 1);
+        let (h2, more2) = collect_page_hashes(&f2.payload);
+        assert_eq!(h2, vec![[2; 16]]);
+        assert_eq!(more2, 0);
+        assert!(p_split.is_empty());
+    }
+
+    #[test]
+    fn pro_search_returns_programs_archives_and_cd_images_issue_71() {
+        use crate::proto::search::{BoolOp, SearchTag};
+
+        let st = st();
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        for (i, name) in [
+            "Sample.zip",
+            "Sample.7z",
+            "Sample.iso",
+            "Sample.exe",
+            "Sample.txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            st.add_file_with_source(
+                [i as u8 + 1; 16],
+                1_000_000,
+                name.into(),
+                ([i as u8 + 1; 16], ip, 4662, true),
+            );
+        }
+
+        let run = |tree: SearchNode| -> Vec<String> {
+            let mut v: Vec<String> = handle_search(&st, SearchRequest { tree })
+                .into_iter()
+                .map(|r| r.name().to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        let with_type = |t: &str| {
+            SearchNode::Bool(
+                BoolOp::And,
+                Box::new(SearchNode::Term("Sample".into())),
+                Box::new(SearchNode::Meta {
+                    tag_name: SearchTag::Id(FT_FILETYPE),
+                    value: t.into(),
+                }),
+            )
+        };
+
+        assert_eq!(
+            run(SearchNode::Term("Sample".into())),
+            vec![
+                "Sample.7z",
+                "Sample.exe",
+                "Sample.iso",
+                "Sample.txt",
+                "Sample.zip"
+            ]
+        );
+        assert_eq!(
+            run(with_type("Pro")),
+            vec!["Sample.7z", "Sample.exe", "Sample.iso", "Sample.zip"]
+        );
+        assert_eq!(run(with_type("Arc")), vec!["Sample.7z", "Sample.zip"]);
+        assert_eq!(run(with_type("Iso")), vec!["Sample.iso"]);
     }
 }
 
