@@ -48,6 +48,19 @@ Earlier releases are described in their release commit messages.
   without calling `note_server_registration`. Non-empty `0xA4` payloads are
   dropped.
 
+### Per-connection memory reclamation (PR #74)
+
+- **Reclaim grown `Framed` codec buffers:** `reclaim_buffer()` now rewinds an
+  empty `BytesMut` in place with `reserve(FRESH_BUF)` when `capacity()` is
+  below `FRESH_BUF` (2 KiB) so its real allocation size is visible, then
+  replaces it with a fresh 2 KiB buffer whenever it has grown. The 8 KiB
+  high-water threshold (`BUF_HIGH_WATER`) is removed, reclaiming 2–8 KiB
+  buffers as well without allocating on small frames.
+- **Shrink sent search-result buffers:** `take_search_result_page_with_limits()`
+  now calls `pending.shrink_to_fit()` after `drain(..taken)`, and search parse
+  failures replace `pending_search` with `Vec::new()` instead of `clear()`,
+  releasing unused search-result capacity immediately.
+
 ## 0.9.91
 
 ### LowID hole punch over IPv6 (issue #69)
