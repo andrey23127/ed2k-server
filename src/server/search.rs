@@ -587,6 +587,9 @@ fn take_search_result_page_with_limits(
     }
 
     pending.drain(..taken);
+    // `pending` lives as long as the connection, and `handle_search` sizes it for
+    // max_search_results however few files matched. drain() keeps that allocation.
+    pending.shrink_to_fit();
     payload[0..4].copy_from_slice(&(taken as u32).to_le_bytes());
     payload.put_u8(if pending.is_empty() { 0 } else { 1 });
 
@@ -914,6 +917,31 @@ mod pagination_and_largefile_tests {
         let mut all_seen = h1;
         all_seen.extend(h2);
         assert_eq!(all_seen, expected_hashes);
+    }
+
+    #[test]
+    fn sent_results_do_not_keep_their_allocation() {
+        let st = st();
+        let rec = |i: u8| {
+            FileRecord::new(
+                [i; 16],
+                1_000_000,
+                &format!("{i:02}.txt"),
+                vec![src(1, Ipv4Addr::new(1, 2, 3, 4), true)].into(),
+            )
+        };
+        let mut pending = Vec::with_capacity(201);
+        pending.extend((0..10).map(rec));
+
+        // Rows left for "More": room for those rows only.
+        take_search_result_page_with_limits(&st, &mut pending, 6, 250_000);
+        assert_eq!(pending.len(), 4);
+        assert!(pending.capacity() < 201, "capacity {}", pending.capacity());
+        assert_eq!(pending[0].hash, [6; 16]);
+
+        // Everything sent: nothing kept.
+        take_search_result_page_with_limits(&st, &mut pending, 6, 250_000);
+        assert_eq!(pending.capacity(), 0);
     }
 
     #[test]

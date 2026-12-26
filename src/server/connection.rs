@@ -749,10 +749,8 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
 
 /// Starting (and target) size of each codec buffer.
 const FRESH_BUF: usize = 2 * 1024;
-/// Hand a buffer back once it has grown past this and is drained.
-const BUF_HIGH_WATER: usize = 8 * 1024;
 
-/// Give back an oversized-but-empty codec buffer.
+/// Give back every codec buffer that is empty but has grown.
 ///
 /// `Framed` grows its read/write buffers to fit the largest frame it ever sees (a
 /// big OFFERFILES publish, a large search page) and then NEVER shrinks them, so the
@@ -765,11 +763,33 @@ const BUF_HIGH_WATER: usize = 8 * 1024;
 /// replacing a NON-empty buffer would corrupt the stream. When it is drained there
 /// is nothing to preserve.
 fn reclaim_framed_buffers(framed: &mut Framed<CryptStream, Ed2kCodec>) {
-    if framed.read_buffer().is_empty() && framed.read_buffer().capacity() > BUF_HIGH_WATER {
-        *framed.read_buffer_mut() = BytesMut::with_capacity(FRESH_BUF);
+    reclaim_buffer(framed.read_buffer_mut());
+    reclaim_buffer(framed.write_buffer_mut());
+}
+
+/// Bring one drained codec buffer back to `FRESH_BUF`.
+///
+/// `BytesMut::capacity()` is not the size of the allocation: consuming bytes moves
+/// the start of the view forward and lowers the capacity by the same amount. A
+/// buffer that grew to 32 KiB and sent a 31 KiB frame is empty and reports 1 KiB,
+/// so comparing the capacity with a high-water mark misses it.
+///
+/// Every codec buffer is allocated with at least `FRESH_BUF`, so one that reports
+/// less has consumed bytes in front of the view. `reserve` then moves the view back
+/// to the start of the same allocation (nothing to copy, nothing to allocate) and
+/// the capacity is the real size again. That is the usual case, a small frame in a
+/// fresh buffer, and it ends here. Anything other than `FRESH_BUF` has grown. (A
+/// grown buffer left with a tail of exactly `FRESH_BUF` passes for a fresh one; a
+/// later frame gives it back.)
+fn reclaim_buffer(buf: &mut BytesMut) {
+    if !buf.is_empty() {
+        return;
     }
-    if framed.write_buffer().is_empty() && framed.write_buffer().capacity() > BUF_HIGH_WATER {
-        *framed.write_buffer_mut() = BytesMut::with_capacity(FRESH_BUF);
+    if buf.capacity() < FRESH_BUF {
+        buf.reserve(FRESH_BUF);
+    }
+    if buf.capacity() != FRESH_BUF {
+        *buf = BytesMut::with_capacity(FRESH_BUF);
     }
 }
 
@@ -1326,7 +1346,8 @@ async fn dispatch(
                     } else {
                         warn!(ip = %peer.ip(), error = %e, "search parse failed");
                     }
-                    pending_search.clear();
+                    // Not clear(): that would keep the allocation.
+                    *pending_search = Vec::new();
                     let mut p = BytesMut::new();
                     p.put_u32_le(0u32);
                     p.put_u8(0u8);
@@ -1553,6 +1574,101 @@ async fn dispatch(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    use bytes::Buf;
+    use tokio_util::codec::{Decoder, Encoder};
+
+    /// Encode a frame with `payload_len` incompressible bytes into `buf`.
+    fn encode(buf: &mut BytesMut, payload_len: usize) {
+        let mut x = 0x9E37_79B9u32;
+        let payload = (0..payload_len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        Ed2kCodec::new(1_000_000)
+            .encode(Frame::new(OP_SEARCHRESULT, payload), buf)
+            .unwrap();
+    }
+
+    #[test]
+    fn drained_write_buffer_is_released_whatever_tail_is_left() {
+        for payload_len in [3_000, 9_000, 20_000, 32_000, 100_000] {
+            let mut buf = BytesMut::with_capacity(FRESH_BUF);
+            // A small frame first, so the big one does not start at offset 0.
+            encode(&mut buf, 40);
+            buf.advance(buf.len());
+            encode(&mut buf, payload_len);
+            let grown = buf.as_ptr();
+            // As a socket takes it: in pieces.
+            while !buf.is_empty() {
+                buf.advance(buf.len().min(1_460));
+            }
+            reclaim_buffer(&mut buf);
+            assert_eq!(buf.capacity(), FRESH_BUF, "payload {payload_len}");
+            assert_ne!(buf.as_ptr(), grown);
+        }
+    }
+
+    #[test]
+    fn drained_read_buffer_is_released_after_decode() {
+        for payload_len in [3_000, 9_000, 20_000, 32_000, 100_000] {
+            let mut wire = BytesMut::new();
+            encode(&mut wire, payload_len);
+            let mut buf = BytesMut::with_capacity(FRESH_BUF);
+            let mut codec = Ed2kCodec::new(1_000_000);
+            let mut got = None;
+            let mut start = buf.as_ptr();
+            for part in wire.chunks(1_460) {
+                buf.extend_from_slice(part);
+                start = buf.as_ptr();
+                if let Some(f) = codec.decode(&mut buf).unwrap() {
+                    got = Some(f);
+                }
+            }
+            assert_eq!(got.unwrap().payload.len(), payload_len);
+            assert!(buf.is_empty());
+            reclaim_buffer(&mut buf);
+            assert_eq!(buf.capacity(), FRESH_BUF, "payload {payload_len}");
+            assert_ne!(buf.as_ptr(), start);
+        }
+    }
+
+    #[test]
+    fn small_frames_keep_the_same_allocation() {
+        let mut wbuf = BytesMut::with_capacity(FRESH_BUF);
+        let mut rbuf = BytesMut::with_capacity(FRESH_BUF);
+        let (w0, r0) = (wbuf.as_ptr(), rbuf.as_ptr());
+        let mut codec = Ed2kCodec::new(1_000_000);
+        for _ in 0..200 {
+            encode(&mut wbuf, 40);
+            rbuf.extend_from_slice(&wbuf);
+            wbuf.advance(wbuf.len());
+            assert!(codec.decode(&mut rbuf).unwrap().is_some());
+            reclaim_buffer(&mut wbuf);
+            reclaim_buffer(&mut rbuf);
+            assert_eq!((wbuf.as_ptr(), rbuf.as_ptr()), (w0, r0));
+            assert_eq!((wbuf.capacity(), rbuf.capacity()), (FRESH_BUF, FRESH_BUF));
+        }
+    }
+
+    #[test]
+    fn a_buffer_holding_bytes_is_left_alone() {
+        let mut buf = BytesMut::with_capacity(FRESH_BUF);
+        encode(&mut buf, 20_000);
+        buf.advance(buf.len() - 3);
+        let (ptr, cap, rest) = (buf.as_ptr(), buf.capacity(), buf.to_vec());
+        reclaim_buffer(&mut buf);
+        assert_eq!((buf.as_ptr(), buf.capacity()), (ptr, cap));
+        assert_eq!(&buf[..], &rest[..]);
+    }
 }
 
 #[cfg(test)]
