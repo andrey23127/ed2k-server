@@ -10,8 +10,8 @@ use crate::proto::{
         collect_terms, evaluate_prepared, parse, prepare, resolve_codecs, uses_complete_sources,
         uses_media, FileFacts, SearchNode,
     },
-    tags::{Tag, TagValue},
-    write_tag_list, Frame,
+    tags::{write_tag_list_with_format, Tag, TagValue},
+    Frame,
 };
 use crate::state::ServerState;
 use anyhow::Result;
@@ -149,6 +149,28 @@ impl Ord for Ranked {
 /// answer worth protecting, while a stalled server affects every user.
 const MAX_UNINDEXED_SCAN: usize = 50_000;
 
+/// Negotiated TCP search reply format derived from `CT_SERVER_FLAGS`
+/// (issue #77). Compression (`0x0001`) is enforced on `Ed2kCodec` itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchReplyCaps {
+    pub new_tags: bool,
+    pub large_files: bool,
+}
+
+impl SearchReplyCaps {
+    pub const MODERN: Self = Self {
+        new_tags: true,
+        large_files: true,
+    };
+
+    pub fn from_server_flags(flags: u32) -> Self {
+        Self {
+            new_tags: flags & CAPABLE_NEWTAGS != 0,
+            large_files: flags & CAPABLE_LARGEFILES != 0,
+        }
+    }
+}
+
 /// Decoded search request.
 pub struct SearchRequest {
     pub tree: SearchNode,
@@ -173,13 +195,23 @@ pub fn search_by_hash(
     state: &ServerState,
     tree: &SearchNode,
 ) -> Option<Vec<crate::state::file_id::FileRecord>> {
+    search_by_hash_with_caps(state, tree, SearchReplyCaps::MODERN)
+}
+
+pub fn search_by_hash_with_caps(
+    state: &ServerState,
+    tree: &SearchNode,
+    caps: SearchReplyCaps,
+) -> Option<Vec<crate::state::file_id::FileRecord>> {
     let (hash, size) = crate::proto::search::ed2k_file_search(tree)?;
     state.note_hash_search();
     // Nothing else in the query applies (issue #61): not the other words,
-    // not the type or size filters. Only what the content filter withholds.
+    // not the type or size filters. Only what the content filter withholds
+    // (and the client's large-file capability, issue #77).
     let rec = state.file_slab.get_by_hash(&hash).filter(|r| {
         !r.sources.is_empty()
             && (size == 0 || r.size == size)
+            && (caps.large_files || r.size <= u32::MAX as u64)
             && !state.filter.is_withheld(&r.hash, r.name())
     });
     debug!(hash = %hex::encode(hash), size, found = rec.is_some(), "search by file hash");
@@ -190,13 +222,21 @@ pub fn search_by_hash(
 /// Run a search and return the best matching file entries, at most
 /// `limits.max_search_results` of them, best-sourced first.
 /// The caller paginates this into SEARCHRESULT frames via
-/// build_search_result_page + QUERY_MORE_RESULT.
+/// take_search_result_page_with_caps + QUERY_MORE_RESULT.
 pub fn handle_search(
     state: &ServerState,
     req: SearchRequest,
 ) -> Vec<crate::state::file_id::FileRecord> {
+    handle_search_with_caps(state, req, SearchReplyCaps::MODERN)
+}
+
+pub fn handle_search_with_caps(
+    state: &ServerState,
+    req: SearchRequest,
+    caps: SearchReplyCaps,
+) -> Vec<crate::state::file_id::FileRecord> {
     state.note_search();
-    if let Some(found) = search_by_hash(state, &req.tree) {
+    if let Some(found) = search_by_hash_with_caps(state, &req.tree, caps) {
         return found;
     }
 
@@ -323,6 +363,12 @@ pub fn handle_search(
         // clients can't download from a file with no sources, which is also why
         // such entries would show "0% (0)" in the eMule complete-sources column.
         if entry.sources.is_empty() {
+            return true;
+        }
+        // Issue #77: skip >4 GiB files before ranking when the client did not
+        // advertise CAPABLE_LARGEFILES (0x0100), so smaller matches can fill
+        // the page.
+        if !caps.large_files && entry.size > u32::MAX as u64 {
             return true;
         }
         // Folded, so the predicate compares like with like — see the warning
@@ -499,6 +545,7 @@ fn encode_search_result_record(
     state: &ServerState,
     file: &crate::state::file_id::FileRecord,
     payload: &mut BytesMut,
+    new_tags: bool,
 ) {
     payload.put_slice(&file.hash);
 
@@ -544,7 +591,7 @@ fn encode_search_result_record(
     }
     push_media_tags(state, &file.hash, &mut tags);
 
-    write_tag_list(payload, &tags);
+    write_tag_list_with_format(payload, &tags, new_tags);
 }
 
 /// Drain the next SEARCHRESULT frame from `pending`, bounded by both
@@ -557,11 +604,20 @@ pub fn take_search_result_page(
     state: &ServerState,
     pending: &mut Vec<crate::state::file_id::FileRecord>,
 ) -> Frame {
+    take_search_result_page_with_caps(state, pending, SearchReplyCaps::MODERN)
+}
+
+pub fn take_search_result_page_with_caps(
+    state: &ServerState,
+    pending: &mut Vec<crate::state::file_id::FileRecord>,
+    caps: SearchReplyCaps,
+) -> Frame {
     take_search_result_page_with_limits(
         state,
         pending,
         search_page_size(state),
         MAX_SEARCH_PAGE_UNCOMPRESSED_BYTES,
+        caps.new_tags,
     )
 }
 
@@ -570,6 +626,7 @@ fn take_search_result_page_with_limits(
     pending: &mut Vec<crate::state::file_id::FileRecord>,
     max_records: usize,
     max_uncompressed_bytes: usize,
+    new_tags: bool,
 ) -> Frame {
     let mut payload = BytesMut::new();
     payload.put_u32_le(0u32);
@@ -578,7 +635,7 @@ fn take_search_result_page_with_limits(
     let mut taken = 0usize;
     for file in pending.iter().take(max_records) {
         rec.clear();
-        encode_search_result_record(state, file, &mut rec);
+        encode_search_result_record(state, file, &mut rec, new_tags);
         if taken > 0 && payload.len() + rec.len() + 1 > max_uncompressed_bytes {
             break;
         }
@@ -611,7 +668,7 @@ pub fn build_search_result_page(
     payload.put_u32_le(page.len() as u32);
 
     for file in page {
-        encode_search_result_record(state, file, &mut payload);
+        encode_search_result_record(state, file, &mut payload, true);
     }
 
     // Trailing byte: 1 = "more results available, send QUERY_MORE_RESULT".
@@ -934,13 +991,13 @@ mod pagination_and_largefile_tests {
         pending.extend((0..10).map(rec));
 
         // Rows left for "More": room for those rows only.
-        take_search_result_page_with_limits(&st, &mut pending, 6, 250_000);
+        take_search_result_page_with_limits(&st, &mut pending, 6, 250_000, true);
         assert_eq!(pending.len(), 4);
         assert!(pending.capacity() < 201, "capacity {}", pending.capacity());
         assert_eq!(pending[0].hash, [6; 16]);
 
         // Everything sent: nothing kept.
-        take_search_result_page_with_limits(&st, &mut pending, 6, 250_000);
+        take_search_result_page_with_limits(&st, &mut pending, 6, 250_000, true);
         assert_eq!(pending.capacity(), 0);
     }
 
@@ -960,7 +1017,7 @@ mod pagination_and_largefile_tests {
 
         // Exact fit: both records on one page, has_more = 0.
         let mut p_fit = recs.clone();
-        let f_fit = take_search_result_page_with_limits(&st, &mut p_fit, 10, exact);
+        let f_fit = take_search_result_page_with_limits(&st, &mut p_fit, 10, exact, true);
         let (h_fit, more_fit) = collect_page_hashes(&f_fit.payload);
         assert_eq!(h_fit, vec![[1; 16], [2; 16]]);
         assert_eq!(more_fit, 0);
@@ -968,13 +1025,13 @@ mod pagination_and_largefile_tests {
 
         // One byte smaller: second record spills to the continuation page.
         let mut p_split = recs;
-        let f1 = take_search_result_page_with_limits(&st, &mut p_split, 10, exact - 1);
+        let f1 = take_search_result_page_with_limits(&st, &mut p_split, 10, exact - 1, true);
         let (h1, more1) = collect_page_hashes(&f1.payload);
         assert_eq!(h1, vec![[1; 16]]);
         assert_eq!(more1, 1);
         assert_eq!(p_split.len(), 1);
 
-        let f2 = take_search_result_page_with_limits(&st, &mut p_split, 10, exact - 1);
+        let f2 = take_search_result_page_with_limits(&st, &mut p_split, 10, exact - 1, true);
         let (h2, more2) = collect_page_hashes(&f2.payload);
         assert_eq!(h2, vec![[2; 16]]);
         assert_eq!(more2, 0);
@@ -1151,5 +1208,118 @@ mod media_search_tests {
         let has = |needle: &[u8]| p.windows(needle.len()).any(|w| w == needle);
         assert!(has(b"h264"), "codec tag");
         assert!(has(&[0xD3]) && has(&3300u32.to_le_bytes()[..2]), "length tag");
+    }
+
+    #[test]
+    fn tcp_search_respects_newtags_and_largefiles_caps_issue_77() {
+        let state = st();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        state.add_file_with_source(
+            [1; 16],
+            u32::MAX as u64,
+            "edge exact 32bit.txt".into(),
+            ([1; 16], ip, 4662, true),
+        );
+        state.add_file_with_source(
+            [2; 16],
+            1u64 << 32,
+            "edge over 32bit.txt".into(),
+            ([1; 16], ip, 4662, true),
+        );
+        let q = || SearchRequest { tree: SearchNode::Term("edge".into()) };
+
+        // Without CAPABLE_LARGEFILES: 2^32 - 1 survives, 2^32 is dropped before ranking.
+        let legacy_caps = SearchReplyCaps::from_server_flags(0);
+        let legacy_hits = handle_search_with_caps(&state, q(), legacy_caps);
+        assert_eq!(legacy_hits.iter().map(|r| r.hash).collect::<Vec<_>>(), vec![[1; 16]]);
+
+        // Hash search also respects large-file capability.
+        let hash_q = SearchNode::Term(format!("ed2k::{}", hex::encode([2; 16])));
+        assert!(search_by_hash_with_caps(&state, &hash_q, legacy_caps).unwrap().is_empty());
+        assert_eq!(
+            search_by_hash_with_caps(&state, &hash_q, SearchReplyCaps::from_server_flags(CAPABLE_LARGEFILES))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // With CAPABLE_LARGEFILES: both files are returned.
+        let large_hits = handle_search_with_caps(
+            &state,
+            q(),
+            SearchReplyCaps::from_server_flags(CAPABLE_LARGEFILES),
+        );
+        assert_eq!(large_hits.len(), 2);
+
+        // Classic vs compact tag encoding.
+        let mut p_legacy = vec![legacy_hits[0].clone()];
+        let f_legacy = take_search_result_page_with_caps(&state, &mut p_legacy, legacy_caps);
+        assert_eq!(&f_legacy.payload[30..34], &[0x02, 0x01, 0x00, 0x01]);
+        // Parsed back via read_tag_list cleanly.
+        let mut slice = &f_legacy.payload[26..f_legacy.payload.len() - 1];
+        let tag_count = u32::from_le_bytes(slice[..4].try_into().unwrap());
+        slice = &slice[4..];
+        let tags = crate::proto::tags::read_tag_list(&mut slice, tag_count);
+        assert_eq!(tags.len(), tag_count as usize);
+        assert!(tags.iter().all(|t| matches!(
+            t.value,
+            TagValue::String(_) | TagValue::U32(_)
+        )), "legacy numeric tags must all be UINT32");
+
+        let mut p_modern = vec![legacy_hits[0].clone()];
+        let f_modern = take_search_result_page_with_caps(
+            &state,
+            &mut p_modern,
+            SearchReplyCaps::from_server_flags(CAPABLE_NEWTAGS),
+        );
+        assert_ne!(&f_modern.payload[30..34], &[0x02, 0x01, 0x00, 0x01]);
+        assert!(f_legacy.payload.len() > f_modern.payload.len());
+
+        // Legacy byte budget uses the larger classic encoding.
+        let mut p_budget = vec![legacy_hits[0].clone(), large_hits[0].clone()];
+        let f_b = take_search_result_page_with_limits(
+            &state,
+            &mut p_budget,
+            10,
+            f_legacy.payload.len(),
+            false,
+        );
+        assert_eq!(u32::from_le_bytes(f_b.payload[0..4].try_into().unwrap()), 1);
+        assert_eq!(*f_b.payload.last().unwrap(), 1);
+    }
+
+    #[test]
+    fn or_with_wildcard_or_anchor_returns_both_matches_issue_75() {
+        let state = st();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        state.add_file_with_source(
+            [1; 16],
+            12_345,
+            "Alpha Bravo.txt".into(),
+            ([1; 16], ip, 4662, true),
+        );
+        state.add_file_with_source(
+            [2; 16],
+            12_345,
+            "Alpha Delta.txt".into(),
+            ([1; 16], ip, 4662, true),
+        );
+        let t = |s: &str| SearchNode::Term(s.into());
+        let and = |a, b| SearchNode::Bool(BoolOp::And, Box::new(a), Box::new(b));
+        let or = |a, b| SearchNode::Bool(BoolOp::Or, Box::new(a), Box::new(b));
+        for q in [
+            and(t("alpha"), or(t("delta"), t("bravo"))),
+            and(t("alpha"), or(t("delta"), t("bra*"))),
+            and(t("alpha"), or(t("bra*"), t("delta"))),
+            and(t("alpha"), or(t("delta"), t("^bra"))),
+            and(t("alpha"), or(t("^bra"), t("delta"))),
+        ] {
+            let mut got: Vec<_> = handle_search(&state, SearchRequest { tree: q })
+                .into_iter()
+                .map(|r| r.hash)
+                .collect();
+            got.sort();
+            assert_eq!(got, vec![[1; 16], [2; 16]]);
+        }
     }
 }

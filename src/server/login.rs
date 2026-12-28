@@ -243,12 +243,18 @@ pub fn build_welcome_batch_with(
     //                          client_ids in OFFERFILES (complete/partial marker)
     //   0x0008 NEWTAGS
     //   0x0010 UNICODE
-    //   0x0040 RELATEDSEARCH
     //   0x0080 TYPETAGINTEGER
     //   0x0100 LARGEFILES
     //   0x0400 TCPOBFUSCATION — required (with non-zero obf port) for "Obfuscation: Yes"
-    //   = 0x05DD
+    //   = 0x059D (0x0040 RELATEDSEARCH intentionally cleared, issue #79)
     {
+        const SRV_TCPFLG_COMPRESSION: u32 = 0x0001;
+        const SRV_TCPFLG_NEWTAGS: u32 = 0x0008;
+        const SRV_TCPFLG_UNICODE: u32 = 0x0010;
+        const SRV_TCPFLG_TYPETAGINTEGER: u32 = 0x0080;
+        const SRV_TCPFLG_LARGEFILES: u32 = 0x0100;
+        const SRV_TCPFLG_TCPOBFUSCATION: u32 = 0x0400;
+
         let reported_ip = reported_client_ip(
             client.ip,
             client.is_high_id,
@@ -256,7 +262,12 @@ pub fn build_welcome_batch_with(
             &live.server.this_ip,
         );
         //   0x4000 IPV6           — added only when the server actually speaks it
-        let mut tcp_flags: u32 = 0x0000_05DD;
+        let mut tcp_flags: u32 = SRV_TCPFLG_COMPRESSION
+            | SRV_TCPFLG_NEWTAGS
+            | SRV_TCPFLG_UNICODE
+            | SRV_TCPFLG_TYPETAGINTEGER
+            | SRV_TCPFLG_LARGEFILES
+            | SRV_TCPFLG_TCPOBFUSCATION;
         // LowID hole punch is always on: say so (issue #35).
         tcp_flags |= crate::proto::opcodes::SRVFLG_LOWID_HOLEPUNCH;
         // Lugdunum's NAT callback, beside it (issue #39). Lugdunum sets the
@@ -1895,10 +1906,77 @@ mod tests {
         assert_ne!(SRVCAP_IPV6, SRV_TCPFLG_IPV6);
         // ...and the server bit must not collide with the flags already sent.
         assert_eq!(
-            0x0000_05DD & SRV_TCPFLG_IPV6,
+            0x0000_059D & SRV_TCPFLG_IPV6,
             0,
             "collides with existing flags"
         );
+    }
+
+    #[test]
+    fn idchange_clears_relatedsearch_and_preserves_other_flags_issue_79() {
+        let base_cfg = Config::minimal_test_config();
+        let client = ClientHandle {
+            user_hash: [0x79; 16],
+            assigned_id: 1234,
+            ip: IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10)),
+            port: 4662,
+            udp_port: 0,
+            natt_capable: false,
+            nick: "t".into(),
+            server_flags: 0x0109,
+            ipv6_capable: false,
+            ipv6: None,
+            is_high_id: false,
+            connected_at: std::time::Instant::now(),
+            country: "??".into(),
+            software: "test".into(),
+            software_detail: "test".into(),
+            login_fp: String::new(),
+            csam_attempts: 0,
+            soft_limit_warned: false,
+            offer_policy: None,
+            slot: Default::default(),
+            tx: None,
+            last_activity_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+
+        let idchange_flags = |cfg: &Config| -> u32 {
+            let state = ServerState::new(
+                std::sync::Arc::new(crate::filter::ContentFilter::new()),
+                std::sync::Arc::new(cfg.clone()),
+            );
+            let frames = build_welcome_batch_with(cfg, &state, &client, false, 4662);
+            let f = frames.iter().find(|f| f.opcode == OP_IDCHANGE).unwrap();
+            u32::from_le_bytes(f.payload[4..8].try_into().unwrap())
+        };
+
+        // Default config.
+        let flags = idchange_flags(&base_cfg);
+        assert_eq!(flags & 0x0040, 0, "RELATEDSEARCH must be cleared");
+        assert_ne!(flags & 0x0080, 0, "TYPETAGINTEGER must remain set");
+        assert_ne!(flags & 0x0100, 0, "LARGEFILES must remain set");
+        assert_ne!(flags & 0x0001, 0, "COMPRESSION must remain set");
+        assert_ne!(flags & 0x0008, 0, "NEWTAGS must remain set");
+        assert_ne!(flags & 0x0010, 0, "UNICODE must remain set");
+        assert_ne!(flags & 0x0400, 0, "TCPOBFUSCATION must remain set");
+        assert_ne!(flags & crate::proto::opcodes::SRVFLG_LOWID_HOLEPUNCH, 0);
+
+        // NAT-enabled config.
+        let mut nat_cfg = base_cfg.clone();
+        nat_cfg.network.lugdunum_natt = true;
+        nat_cfg.network.holepunch_extension = true;
+        let nat_flags = idchange_flags(&nat_cfg);
+        assert_eq!(nat_flags & 0x0040, 0);
+        assert_ne!(nat_flags & crate::server::lugdunum_natt::SRVCAP_NATTRAVERSAL, 0);
+        assert_ne!(nat_flags & crate::proto::opcodes::SRVFLG_HOLEPUNCH_EXT, 0);
+
+        // IPv6-enabled config.
+        let mut v6_cfg = base_cfg;
+        v6_cfg.network.ipv6_publish_sources = true;
+        let v6_flags = idchange_flags(&v6_cfg);
+        assert_eq!(v6_flags & 0x0040, 0);
+        assert_ne!(v6_flags & SRV_TCPFLG_IPV6, 0);
+        assert_ne!(v6_flags & crate::proto::opcodes::SRVFLG_IPV6_UPDATE, 0);
     }
 
     #[test]

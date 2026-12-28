@@ -460,8 +460,13 @@ pub fn is_part_estimate(lo: u64, hi: u64) -> bool {
 /// What `add_or_refresh_source_sized` did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SizedMerge {
-    /// Added or refreshed; the stored name when the publisher used another.
-    Merged(Option<Arc<str>>),
+    /// Added or refreshed; `alias` holds the stored name when the publisher
+    /// used another, and `endpoint_changed` is true when an existing source's
+    /// IPv4 or TCP port was updated (issue #86).
+    Merged {
+        alias: Option<Arc<str>>,
+        endpoint_changed: bool,
+    },
     /// The record holds another size (given) and still has sources: not
     /// merged.
     SizeMismatch(u64),
@@ -827,7 +832,7 @@ impl FileSlab {
             return None;
         }
         if let Some(existing) = r.sources.iter_mut().find(|s| s.user_hash == src.user_hash) {
-            existing.set_complete(src.complete());
+            *existing = src;
         } else {
             r.sources.push(src);
         }
@@ -869,15 +874,21 @@ impl FileSlab {
             // The full size of a file stored cut to 32 bits (or unknown).
             r.size = size;
         }
+        let mut endpoint_changed = false;
         if let Some(existing) = r.sources.iter_mut().find(|s| s.user_hash == src.user_hash) {
-            existing.set_complete(src.complete());
+            endpoint_changed = existing.ipv4 != src.ipv4 || existing.port() != src.port();
+            *existing = src;
         } else {
             r.sources.push(src);
         }
-        if r.name() == published_as {
-            SizedMerge::Merged(None)
+        let alias = if r.name() == published_as {
+            None
         } else {
-            SizedMerge::Merged(Some(Arc::from(r.name())))
+            Some(Arc::from(r.name()))
+        };
+        SizedMerge::Merged {
+            alias,
+            endpoint_changed,
         }
     }
 
@@ -896,7 +907,7 @@ impl FileSlab {
                 return false;
             }
             if let Some(existing) = r.sources.iter_mut().find(|s| s.user_hash == src.user_hash) {
-                existing.set_complete(src.complete());
+                *existing = src;
             } else {
                 r.sources.push(src);
             }
@@ -909,16 +920,28 @@ impl FileSlab {
     /// true if the file is now sourceless (an orphan the caller should evict).
     /// Replaces the per-file body of `remove_sources_of`.
     pub fn remove_user_source(&self, id: FileId, user_hash: &FileHash) -> bool {
+        self.remove_user_source_with_hash(id, user_hash).0
+    }
+
+    /// Like `remove_user_source`, also returning the record's hash when at
+    /// least one source entry was removed so callers can invalidate caches.
+    pub fn remove_user_source_with_hash(
+        &self,
+        id: FileId,
+        user_hash: &FileHash,
+    ) -> (bool, Option<FileHash>) {
         let shard = match self.shards.get(id_shard(id)) {
             Some(s) => s,
-            None => return false,
+            None => return (false, None),
         };
         let mut sh = shard.write().unwrap();
         if let Some(r) = sh.records.get_mut(id_index(id)) {
             if !r.alive() {
-                return false;
+                return (false, None);
             }
+            let before = r.sources.len();
             r.sources.retain(|s| &s.user_hash != user_hash);
+            let removed_hash = (r.sources.len() != before).then_some(r.hash);
             // When a file drops from 2+ sources back down to 0 or 1, move the
             // remaining Source (if any) back inline and free the spilled heap
             // buffer. Guarded by `len() <= 1 && spilled()` so popular multi-source
@@ -927,9 +950,9 @@ impl FileSlab {
             if r.sources.len() <= 1 && r.sources.spilled() {
                 r.sources.shrink_to_fit();
             }
-            return r.sources.is_empty();
+            return (r.sources.is_empty(), removed_hash);
         }
-        false
+        (false, None)
     }
 
     /// Iterate every LIVE record, calling `f(id, &record)`. Replaces
@@ -1521,15 +1544,51 @@ mod tests {
             SizedMerge::SizeMismatch(2_000_000_000)
         );
         assert_eq!(slab.get(id).unwrap().sources.len(), 1);
-        assert_eq!(slab.add_or_refresh_source_sized(&h, 2_000_000_000, c, "f"), SizedMerge::Merged(None));
-        assert_eq!(slab.add_or_refresh_source_sized(&h, 0, b, "f"), SizedMerge::Merged(None), "0 is unknown");
+        assert_eq!(
+            slab.add_or_refresh_source_sized(&h, 2_000_000_000, c, "f"),
+            SizedMerge::Merged { alias: None, endpoint_changed: false }
+        );
+        assert_eq!(
+            slab.add_or_refresh_source_sized(&h, 0, b, "f"),
+            SizedMerge::Merged { alias: None, endpoint_changed: false },
+            "0 is unknown"
+        );
         // Once nobody holds the first size, the next publisher's size wins.
         for u in [[1u8; 16], [2; 16], [3; 16]] {
             slab.remove_user_source(id, &u);
         }
         let d = Source::new([4; 16], "1.2.3.7".parse().unwrap(), 4662, true);
-        assert_eq!(slab.add_or_refresh_source_sized(&h, 7, d, "f"), SizedMerge::Merged(None));
+        assert_eq!(
+            slab.add_or_refresh_source_sized(&h, 7, d, "f"),
+            SizedMerge::Merged { alias: None, endpoint_changed: false }
+        );
         assert_eq!(slab.get(id).unwrap().size, 7);
+    }
+
+    #[test]
+    fn reoffer_refreshes_port_and_ip_issue_86() {
+        let slab = FileSlab::new();
+        let h = [0x86u8; 16];
+        let u = [0x11u8; 16];
+        let other = [0x22u8; 16];
+        let old_src = Source::new(u, "198.51.100.1".parse().unwrap(), 4662, false);
+        let peer_src = Source::new(other, "198.51.100.2".parse().unwrap(), 5000, true);
+        let (id, _) = slab.get_or_insert(h, 1234, "f", old_src);
+        let _ = slab.add_or_refresh_source_sized(&h, 1234, peer_src, "f");
+
+        let new_src = Source::new(u, "198.51.100.9".parse().unwrap(), 4777, true);
+        assert_eq!(
+            slab.add_or_refresh_source_sized(&h, 1234, new_src, "f"),
+            SizedMerge::Merged { alias: None, endpoint_changed: true }
+        );
+        let rec = slab.get(id).unwrap();
+        assert_eq!(rec.sources.len(), 2);
+        let refreshed = rec.sources.iter().find(|s| s.user_hash == u).unwrap();
+        assert_eq!(refreshed.port(), 4777);
+        assert_eq!(refreshed.ip(), "198.51.100.9".parse::<std::net::IpAddr>().unwrap());
+        assert!(refreshed.complete());
+        let kept = rec.sources.iter().find(|s| s.user_hash == other).unwrap();
+        assert_eq!(kept.port(), 5000);
     }
 
     #[test]
@@ -1551,7 +1610,10 @@ mod tests {
         let a = Source::new([1; 16], "1.2.3.4".parse().unwrap(), 4662, true);
         let b = Source::new([2; 16], "1.2.3.5".parse().unwrap(), 4662, true);
         let (id, _) = slab.get_or_insert(h, big & 0xFFFF_FFFF, "f", a);
-        assert_eq!(slab.add_or_refresh_source_sized(&h, big, b, "f"), SizedMerge::Merged(None));
+        assert_eq!(
+            slab.add_or_refresh_source_sized(&h, big, b, "f"),
+            SizedMerge::Merged { alias: None, endpoint_changed: false }
+        );
         assert_eq!(slab.get(id).unwrap().size, big);
     }
 

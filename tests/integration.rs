@@ -1479,3 +1479,262 @@ async fn duplicate_login_resets_retired_lowid_and_stale_natt_udp_port() {
     assert_eq!(state.client_by_assigned_id(id2).unwrap().assigned_id, id2);
     assert!(state.client_by_assigned_id(id1).is_none());
 }
+
+/// Issue #77: TCP search respects CAPABLE_ZLIB (0x0001), CAPABLE_NEWTAGS
+/// (0x0008), and CAPABLE_LARGEFILES (0x0100) on the real wire.
+#[tokio::test]
+async fn tcp_search_wire_respects_client_capabilities_issue_77() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (port, state) = spawn_test_server().await;
+    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 10));
+    state.add_file_with_source(
+        [0xE1; 16],
+        5u64 * 1024 * 1024 * 1024,
+        "captest hugefile.bin".into(),
+        ([0x11; 16], ip, 4662, true),
+    );
+    for i in 0..100u8 {
+        let mut h = [0xA0u8; 16];
+        h[0] = i;
+        state.add_file_with_source(
+            h,
+            10_000 + i as u64,
+            format!("bulkcap sample file number {i:03} identical ascii words.txt"),
+            ([0x11; 16], ip, 4662, true),
+        );
+    }
+
+    async fn send_raw(s: &mut TcpStream, op: u8, payload: &[u8]) {
+        let mut buf = Vec::with_capacity(6 + payload.len());
+        buf.push(PROTO_EDONKEY);
+        buf.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+        buf.push(op);
+        buf.extend_from_slice(payload);
+        s.write_all(&buf).await.unwrap();
+    }
+    async fn read_raw(s: &mut TcpStream) -> (u8, u8, Vec<u8>) {
+        let mut hdr = [0u8; 6];
+        s.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 1];
+        s.read_exact(&mut body).await.unwrap();
+        (hdr[0], hdr[5], body)
+    }
+    async fn drain_welcome(s: &mut TcpStream) {
+        // Welcome batch sends IDCHANGE, SERVERSTATUS, and 2 SERVERMESSAGE lines.
+        let mut got_id = false;
+        while !got_id {
+            let (_proto, op, _body) = read_raw(s).await;
+            if op == OP_IDCHANGE {
+                got_id = true;
+            }
+        }
+        for _ in 0..3 {
+            let _ = read_raw(s).await;
+        }
+    }
+    let login_with = |uh: [u8; 16], flags: u32| -> Vec<u8> {
+        let mut p = build_login(uh, 4662, "cap");
+        let len = p.len();
+        p[len - 4..len].copy_from_slice(&flags.to_le_bytes());
+        p
+    };
+    let search_term = |term: &str| -> Vec<u8> {
+        let mut p = Vec::new();
+        p.push(0x01); // NODE_STRING
+        p.extend_from_slice(&(term.len() as u16).to_le_bytes());
+        p.extend_from_slice(term.as_bytes());
+        p
+    };
+
+    // 1. Legacy client (flags = 0): no 5 GiB file, classic tags, plain 0xE3 bulk page.
+    let mut s0 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    send_raw(&mut s0, OP_LOGINREQUEST, &login_with([0x71; 16], 0)).await;
+    drain_welcome(&mut s0).await;
+
+    send_raw(&mut s0, OP_SEARCHREQUEST, &search_term("hugefile")).await;
+    let (proto, op, body) = read_raw(&mut s0).await;
+    assert_eq!((proto, op), (PROTO_EDONKEY, OP_SEARCHRESULT));
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 0);
+
+    send_raw(&mut s0, OP_SEARCHREQUEST, &search_term("bulkcap")).await;
+    let (proto, op, body) = read_raw(&mut s0).await;
+    assert_eq!((proto, op), (PROTO_EDONKEY, OP_SEARCHRESULT), "must stay uncompressed without CAPABLE_ZLIB");
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 100);
+    assert_eq!(&body[30..34], &[0x02, 0x01, 0x00, 0x01], "classic filename tag header");
+
+    // 2. Modern client (0x0109): receives 5 GiB file, compact tags, packed 0xD4 bulk page.
+    let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    send_raw(
+        &mut s1,
+        OP_LOGINREQUEST,
+        &login_with([0x72; 16], CAPABLE_ZLIB | CAPABLE_NEWTAGS | CAPABLE_LARGEFILES),
+    )
+    .await;
+    drain_welcome(&mut s1).await;
+
+    send_raw(&mut s1, OP_SEARCHREQUEST, &search_term("hugefile")).await;
+    let (proto, op, body) = read_raw(&mut s1).await;
+    assert_eq!((proto, op), (PROTO_EDONKEY, OP_SEARCHRESULT));
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 1);
+
+    send_raw(&mut s1, OP_SEARCHREQUEST, &search_term("bulkcap")).await;
+    let (proto, op, _body) = read_raw(&mut s1).await;
+    assert_eq!((proto, op), (PROTO_PACKED, OP_SEARCHRESULT), "must pack with CAPABLE_ZLIB");
+}
+
+/// Issue #86: reoffering after a reconnect with a new TCP port refreshes the
+/// source endpoint in both cold and cached GETSOURCES and search results.
+#[tokio::test]
+async fn reoffer_after_reconnect_updates_port_in_sources_and_cache_issue_86() {
+    let state = ServerState::new(Arc::new(ContentFilter::new()), Arc::new(test_config(0)));
+    let pub_hash = [0x86u8; 16];
+    let file_hash = [0xF6u8; 16];
+    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 42));
+    let id = u32::from_le_bytes([198, 51, 100, 42]);
+
+    // Publisher logs in on port 4662 and offers the file as incomplete.
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    state.register_synthetic_client(
+        pub_hash,
+        id,
+        ip,
+        "pub".into(),
+        "??".into(),
+        "test".into(),
+        0,
+    );
+    {
+        let mut h = state.clients.get_mut(&pub_hash).unwrap();
+        h.ip = ip;
+        h.port = 4662;
+        h.is_high_id = true;
+        h.tx = Some(tx);
+    }
+    state.add_file_with_source(file_hash, 12_345, "sample.bin".into(), (pub_hash, ip, 4662, false));
+
+    // Warm the SmartSources cache with another HighID requester.
+    let asker_hash = [0x99u8; 16];
+    let asker_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 99));
+    state.register_synthetic_client(
+        asker_hash,
+        u32::from_le_bytes([198, 51, 100, 99]),
+        asker_ip,
+        "asker".into(),
+        "??".into(),
+        "test".into(),
+        0,
+    );
+    state.clients.get_mut(&asker_hash).unwrap().is_high_id = true;
+    let asker = state.clients.get(&asker_hash).unwrap().clone();
+    let port_from = |f: &Frame| u16::from_le_bytes([f.payload[21], f.payload[22]]);
+    let first = ed2k_server::server::get_sources::handle_get_sources(
+        &state,
+        &asker,
+        ed2k_server::server::get_sources::GetSourcesRequest {
+            file_hash,
+            size: Some(12_345),
+            obfu: false,
+        },
+    );
+    assert_eq!(first.payload[16], 1);
+    assert_eq!(port_from(&first), 4662);
+
+    // Same publisher reconnects on port 4777 and reoffers as complete.
+    {
+        let mut h = state.clients.get_mut(&pub_hash).unwrap();
+        h.port = 4777;
+    }
+    state.add_file_with_source(file_hash, 12_345, "sample.bin".into(), (pub_hash, ip, 4777, true));
+
+    let after = ed2k_server::server::get_sources::handle_get_sources(
+        &state,
+        &asker,
+        ed2k_server::server::get_sources::GetSourcesRequest {
+            file_hash,
+            size: Some(12_345),
+            obfu: false,
+        },
+    );
+    assert_eq!(after.payload[16], 1);
+    assert_eq!(port_from(&after), 4777, "cached GETSOURCES must be invalidated and show new port");
+
+    let rec = state.file_slab.get_by_hash(&file_hash).unwrap();
+    assert_eq!(rec.complete_source_count(), 1);
+    assert_eq!(state.search_result_source(&rec.sources), (id, 4777));
+}
+
+/// Issue #87: a replacement login retires the displaced session's old shares
+/// so they cannot exhaust `soft_limit_files` for the new session, while keeping
+/// other independent publishers' copies and surviving late old-task exit.
+#[tokio::test]
+async fn replacement_login_retires_old_shares_for_soft_limit_issue_87() {
+    let (port, state) = spawn_test_server().await;
+    let mut cfg = (**state.live_cfg.load()).clone();
+    cfg.limits.soft_limit_files = 1;
+    state.live_cfg.store(Arc::new(cfg));
+
+    let uh = [0x87u8; 16];
+    let other_uh = [0x88u8; 16];
+    let hash_a = [0xAAu8; 16];
+    let hash_b = [0xBBu8; 16];
+    let hash_shared = [0xCCu8; 16];
+
+    // Another independent publisher also shares hash_shared.
+    let s_other = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut f_other = Framed::new(s_other, Ed2kCodec::new(1_000_000));
+    f_other
+        .send(Frame::new(OP_LOGINREQUEST, build_login(other_uh, 4800, "other")))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), f_other.next()).await
+    {}
+    f_other
+        .send(Frame::new(OP_OFFERFILES, build_offerfiles(hash_shared, "shared.bin", 2000)))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Session 1 logs in and publishes hash_a (fills soft_limit = 1).
+    let s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut f1 = Framed::new(s1, Ed2kCodec::new(1_000_000));
+    f1.send(Frame::new(OP_LOGINREQUEST, build_login(uh, 4662, "s1")))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), f1.next()).await
+    {}
+    f1.send(Frame::new(OP_OFFERFILES, build_offerfiles(hash_a, "oldfile.bin", 1000)))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(state.file_slab.get_by_hash(&hash_a).is_some());
+
+    // Session 2 replaces session 1 BEFORE socket 1 closes, and offers hash_b.
+    let s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut f2 = Framed::new(s2, Ed2kCodec::new(1_000_000));
+    f2.send(Frame::new(OP_LOGINREQUEST, build_login(uh, 4777, "s2")))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), f2.next()).await
+    {}
+    // Old share from displaced session 1 must already be retired.
+    assert!(state.file_slab.get_by_hash(&hash_a).is_none(), "old share A retired on replacement");
+    assert!(state.file_slab.get_by_hash(&hash_shared).is_some(), "independent publisher preserved");
+
+    f2.send(Frame::new(OP_OFFERFILES, build_offerfiles(hash_b, "newfile.bin", 1500)))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(state.file_slab.get_by_hash(&hash_b).is_some(), "new share B accepted within soft_limit=1");
+    assert_eq!(state.user_files.get(&uh).map(|s| s.len()), Some(1));
+
+    // Late close of displaced socket 1 must not remove session 2's share B.
+    drop(f1);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(state.file_slab.get_by_hash(&hash_b).is_some(), "B survives displaced session exit");
+    assert!(state.file_slab.get_by_hash(&hash_shared).is_some(), "shared file survives");
+}

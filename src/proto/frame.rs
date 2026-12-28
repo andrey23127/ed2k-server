@@ -68,6 +68,9 @@ pub struct Ed2kCodec {
     /// says nothing about it: zlib expands up to ~1000:1, so a 1 MB frame of
     /// compressed zeros would otherwise inflate to ~1 GB before any parsing.
     pub max_decompressed_size: u32,
+    /// Whether outbound frames above the compression threshold may be emitted
+    /// as packed (`0xD4`) frames (issue #77: requires `CAPABLE_ZLIB`).
+    pub compress_outbound: bool,
 }
 
 impl Ed2kCodec {
@@ -75,7 +78,12 @@ impl Ed2kCodec {
         Self {
             max_frame_size,
             max_decompressed_size: DEFAULT_MAX_DECOMPRESSED,
+            compress_outbound: true,
         }
+    }
+
+    pub fn set_compress_outbound(&mut self, enabled: bool) {
+        self.compress_outbound = enabled;
     }
 
     pub fn with_max_decompressed(mut self, limit: u32) -> Self {
@@ -207,7 +215,7 @@ impl Encoder<Frame> for Ed2kCodec {
         // warrant the work.
         const COMPRESS_THRESHOLD: usize = 4096;
 
-        if item.payload.len() > COMPRESS_THRESHOLD {
+        if self.compress_outbound && item.payload.len() > COMPRESS_THRESHOLD {
             use flate2::write::ZlibEncoder;
             use flate2::Compression;
             use std::io::Write;

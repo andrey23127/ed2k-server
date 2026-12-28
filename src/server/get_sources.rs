@@ -246,23 +246,29 @@ pub fn handle_get_sources(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    // HighID (and departed) sources first, LowID after, each in publish
-    // order (issue #49). A LowID source is no use to a stock LowID requester,
-    // and a reply cut at the cap used to be mostly LowIDs, hiding the HighID
-    // sources behind them. Which LowIDs a requester gets is decided when the
-    // reply is served (`without_owner`): a cached payload is shared by every
-    // kind of requester.
+    // HighID (and departed) sources first, then NAT-capable LowIDs, then
+    // ordinary LowIDs, each in publish order (issues #49, #76). A LowID source
+    // is no use to a stock LowID requester, and a reply cut at the 201-entry
+    // shared cache cap used to hide the only NAT-capable LowID behind 201
+    // ordinary LowIDs. Which LowIDs a requester gets is decided when the reply
+    // is served (`without_owner`): a cached payload is shared by every kind of
+    // requester.
     let sources: Vec<_> = {
-        let (mut direct, mut low) = (Vec::new(), Vec::new());
+        let (mut direct, mut natt_low, mut plain_low) = (Vec::new(), Vec::new(), Vec::new());
         for s in sources {
-            let live_low = state.clients.get(&s.user_hash).is_some_and(|h| !h.is_high_id);
-            if live_low {
-                low.push(s);
-            } else {
-                direct.push(s);
+            match state.clients.get(&s.user_hash) {
+                Some(h) if !h.is_high_id => {
+                    if lowid_natt(&h) {
+                        natt_low.push(s);
+                    } else {
+                        plain_low.push(s);
+                    }
+                }
+                _ => direct.push(s),
             }
         }
-        direct.extend(low);
+        direct.extend(natt_low);
+        direct.extend(plain_low);
         direct
     };
     // This requester's own reach, for the per-requester (IPv6) path.
@@ -921,6 +927,97 @@ mod tests {
         let got = ids(&ask([0xA2; 16], 0x0A0B_0C0D, true, 0x119));
         assert_eq!(got.len(), MAX_SOURCES_PER_REPLY);
         assert_eq!(got[0], u32::from_le_bytes([198, 51, 100, 9]));
+    }
+
+    /// Issue #76: a single NAT-capable LowID at position 200, 201, or 202
+    /// behind ordinary LowIDs must still be returned to a NAT-capable LowID
+    /// requester on both plain and OBFU replies, cold and cached.
+    #[test]
+    fn nat_capable_lowid_survives_behind_201_ordinary_lowids_issue_76() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let ids = |f: &Frame| -> Vec<u32> {
+            let p = &f.payload;
+            let step = if f.opcode == OP_FOUNDSOURCES_OBFU { 7 } else { 6 };
+            (0..p[16] as usize)
+                .map(|i| {
+                    let o = 17 + i * step;
+                    u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])
+                })
+                .collect()
+        };
+
+        for pos_1based in [200usize, 201, 202] {
+            for obfu in [false, true] {
+                let state = ServerState::for_test();
+                let file_hash = [0x76u8; 16];
+                let natt_id = 5001u32; // odd ID, 0x1000
+                for i in 1..=202usize {
+                    let mut h = [0u8; 16];
+                    h[0] = 0x20;
+                    h[1] = (i & 0xFF) as u8;
+                    h[2] = (i >> 8) as u8;
+                    let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, (i & 0xFE) as u8 + 1));
+                    let (id, flags) = if i == pos_1based {
+                        (natt_id, 0x1000u32)
+                    } else {
+                        ((1000 + i * 2) as u32, 0u32)
+                    };
+                    state.add_file_with_source(file_hash, 1234, "f".into(), (h, ip, 4662, true));
+                    state.register_test_client(h, id, false, 0);
+                    state.clients.get_mut(&h).unwrap().server_flags = flags;
+                }
+
+                let ask = |uh: [u8; 16], id: u32, is_high: bool, flags: u32| {
+                    state.register_test_client(uh, id, is_high, 0);
+                    state.clients.get_mut(&uh).unwrap().server_flags = flags;
+                    let r = state.clients.get(&uh).unwrap().clone();
+                    handle_get_sources(&state, &r, GetSourcesRequest { file_hash, size: None, obfu })
+                };
+
+                // Cold NAT-T LowID request, then cached repeat.
+                let cold = ids(&ask([0xD1; 16], 9101, false, 0x1000));
+                assert_eq!(cold, vec![natt_id], "pos={pos_1based} obfu={obfu} cold");
+                let cached = ids(&ask([0xD1; 16], 9101, false, 0x1000));
+                assert_eq!(cached, vec![natt_id], "pos={pos_1based} obfu={obfu} cached");
+
+                // Same cache serves stock LowID (0) and HighID (200).
+                let stock = ids(&ask([0xD2; 16], 9102, false, 0x0119));
+                assert!(stock.is_empty(), "stock LowID gets no LowID sources");
+                let high = ids(&ask([0xD3; 16], 0x0A0B_0C0D, true, 0x0119));
+                assert_eq!(high.len(), MAX_SOURCES_PER_REPLY);
+                assert_eq!(high[0], natt_id, "NAT-capable LowID comes before ordinary LowIDs");
+            }
+        }
+    }
+
+    #[test]
+    fn nat_capable_publisher_requester_still_gets_full_reply_without_self_issue_76() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let state = ServerState::for_test();
+        let file_hash = [0x77u8; 16];
+        let mut me_hash = [0u8; 16];
+        for i in 0..201usize {
+            let mut h = [0u8; 16];
+            h[0] = 0x30;
+            h[1] = (i & 0xFF) as u8;
+            if i == 0 {
+                me_hash = h;
+            }
+            let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, (i & 0xFE) as u8 + 1));
+            state.add_file_with_source(file_hash, 1234, "f".into(), (h, ip, 4662, true));
+            state.register_test_client(h, 2001 + i as u32 * 2, false, 0);
+            state.clients.get_mut(&h).unwrap().server_flags = 0x1000;
+        }
+        let me = state.clients.get(&me_hash).unwrap().clone();
+        let f = handle_get_sources(&state, &me, GetSourcesRequest { file_hash, size: None, obfu: false });
+        assert_eq!(f.payload[16] as usize, MAX_SOURCES_PER_REPLY);
+        let got: Vec<u32> = (0..f.payload[16] as usize)
+            .map(|i| {
+                let o = 17 + i * 6;
+                u32::from_le_bytes([f.payload[o], f.payload[o + 1], f.payload[o + 2], f.payload[o + 3]])
+            })
+            .collect();
+        assert!(!got.contains(&me.assigned_id));
     }
 
     /// Issue #62: a LowID requester with a verified IPv6 and IPv6 callback

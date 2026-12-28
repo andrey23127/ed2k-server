@@ -55,7 +55,7 @@ fn bump(state: &ServerState, key: &str) {
 use crate::server::offerfiles::{
     declared_count, handle_offerfiles, over_hard_limit, parse_offerfiles, soft_limit_message,
 };
-use crate::server::search::{handle_search, SearchRequest};
+use crate::server::search::SearchRequest;
 use crate::state::{ClientHandle, ServerState};
 use anyhow::Result;
 use bytes::{BufMut, BytesMut};
@@ -747,6 +747,24 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
     }
 }
 
+/// Retire a displaced session's slot, stale assigned ID, and old shares
+/// immediately when a replacement login takes over its user hash (issues #64,
+/// #87). Shared hashes (#46) keep their shares because their sessions belong
+/// to distinct concurrent installs.
+pub(crate) fn retire_replaced_session(
+    state: &ServerState,
+    old: &ClientHandle,
+    new_client: &ClientHandle,
+) {
+    old.release_slot();
+    if old.assigned_id != new_client.assigned_id {
+        state.unindex_client_id(old.assigned_id, &old.user_hash);
+    }
+    if !is_shared_hash(state, &new_client.user_hash) {
+        state.remove_sources_of(&new_client.user_hash);
+    }
+}
+
 /// Starting (and target) size of each codec buffer.
 const FRESH_BUF: usize = 2 * 1024;
 
@@ -1038,10 +1056,7 @@ async fn dispatch(
             // sessions until their sockets time out. Also retract its retired
             // assigned_id immediately so it stops resolving at once (#64).
             if let Some(old) = &prev {
-                old.release_slot();
-                if old.assigned_id != new_client.assigned_id {
-                    state.unindex_client_id(old.assigned_id, &old.user_hash);
-                }
+                retire_replaced_session(state, old, &new_client);
             }
             // Reset per-session state after installing `new_client` in `clients`
             // so an in-flight packet for the displaced session cannot repopulate
@@ -1105,6 +1120,11 @@ async fn dispatch(
                 }
             }
             *client = Some(new_client.clone());
+            // Honor client's CAPABLE_ZLIB flag (0x0001) on outbound frames
+            // including packed search pages (issue #77).
+            framed
+                .codec_mut()
+                .set_compress_outbound(new_client.server_flags & CAPABLE_ZLIB != 0);
             let ident = wants_v1 || crate::server::login::ident_at_login(&new_client);
             sess.ident_sent = ident;
             for f in crate::server::login::build_welcome_batch_with(cfg, state, &new_client, ident, peer.port()) {
@@ -1307,12 +1327,13 @@ async fn dispatch(
         }
 
         OP_SEARCHREQUEST => {
-            let Some(_) = client.as_ref() else {
+            let Some(c) = client.as_ref() else {
                 return Err(anyhow::anyhow!("SEARCHREQUEST before login"));
             };
+            let caps = crate::server::search::SearchReplyCaps::from_server_flags(c.server_flags);
             match SearchRequest::parse(&frame.payload) {
                 Ok(req) => {
-                    use crate::server::search::take_search_result_page;
+                    use crate::server::search::{handle_search_with_caps, take_search_result_page_with_caps};
                     // Run the search off the runtime, in a bounded lane
                     // (admission.max_search_jobs / max_queued_tcp_searches,
                     // issue #25). No job within tcp_search_wait_ms → an empty
@@ -1320,9 +1341,11 @@ async fn dispatch(
                     let all = match state.admission.tcp_search_permit().await {
                         Some(permit) => {
                             let st = Arc::clone(state_arc);
-                            crate::admission::run_search(permit, move || handle_search(&st, req))
-                                .await
-                                .unwrap_or_default()
+                            crate::admission::run_search(permit, move || {
+                                handle_search_with_caps(&st, req, caps)
+                            })
+                            .await
+                            .unwrap_or_default()
                         }
                         None => Vec::new(),
                     };
@@ -1332,7 +1355,7 @@ async fn dispatch(
                     // buffer, then drain one page bounded by both record cap
                     // and the 250,000-byte uncompressed limit (issue #72).
                     *pending_search = all; // remainder for QUERY_MORE_RESULT
-                    let frame = take_search_result_page(state, pending_search);
+                    let frame = take_search_result_page_with_caps(state, pending_search, caps);
                     framed.send(frame).await?;
                 }
                 Err(e) => {
@@ -1548,7 +1571,7 @@ async fn dispatch(
         OP_QUERY_MORE_RESULT => {
             // Client wants the next page of the last search. Drain another
             // page from this connection's pending buffer.
-            use crate::server::search::take_search_result_page;
+            use crate::server::search::{take_search_result_page_with_caps, SearchReplyCaps};
             state.note_activity(peer.ip(), crate::server::activity::Kind::TcpMore, &[], true);
             if pending_search.is_empty() {
                 // Nothing buffered — reply with an empty, "no more" result
@@ -1558,8 +1581,13 @@ async fn dispatch(
                 p.put_u8(0u8);
                 framed.send(Frame::new(OP_SEARCHRESULT, p.to_vec())).await?;
             } else {
+                let caps = client
+                    .as_ref()
+                    .map_or(SearchReplyCaps::MODERN, |c| {
+                        SearchReplyCaps::from_server_flags(c.server_flags)
+                    });
                 let before = pending_search.len();
-                let frame = take_search_result_page(state, pending_search);
+                let frame = take_search_result_page_with_caps(state, pending_search, caps);
                 let sent = before - pending_search.len();
                 let has_more = !pending_search.is_empty();
                 debug!(ip = %peer.ip(), page = sent, has_more,

@@ -2,6 +2,69 @@
 
 Earlier releases are described in their release commit messages.
 
+## 0.9.93
+
+### Search correctness & file-type classification (issues #75, #82, #83)
+
+- **Sound `candidate_groups` for wildcard/anchor/metadata `OR` branches (issue #75):**
+  Rewrote `proto::search::candidate_groups()` to build safe exact-token
+  constraints per subtree via `candidate_constraints()`. Wildcard (`bra*`),
+  word-prefix anchor (`^bra`), and metadata-only branches return `None`, so an
+  `OR` with any unconstrained branch is left unconstrained and an enclosing
+  `AND` (e.g. `alpha AND (delta OR bra*)` or `alpha AND (delta OR ^bra)`)
+  seeds from `alpha` instead of dropping matches before evaluation.
+- **Expanded shared file-type extension tables (issue #82):** Added the 328
+  extensions agreed by stock eMule 0.72a and aMule master (including `.m4b`,
+  `.heic`, `.html`, `.cbz`, `.dmg`, etc.) while keeping existing extras
+  (`dll`, `run`, `raw`, `bin`), keeping `Pro` as the union of programs,
+  archives, and CD-images (#71), and keeping narrow `Arc`/`Iso`/numeric IDs.
+- **Selective `EmuleCollection` filtering (issue #83):** Added an explicit
+  `"emulecollection" => ext == "emulecollection"` arm to `file_type_matches()`
+  so `FT_FILETYPE = EmuleCollection` no longer falls through to `_ => true`
+  and matches unrelated files.
+
+### Source selection, login flags & reconnect correctness (issues #76, #79, #86, #87)
+
+- **Prioritize NAT-capable LowIDs in `GETSOURCES` (issue #76):**
+  `handle_get_sources()` now partitions the 800-source scan into direct
+  sources → NAT-capable LowIDs (`OWNER_NATT`) → ordinary LowIDs (preserving
+  publication order within each group) before the 201-entry shared cache cap.
+  Prevents the only NAT-capable LowID from being hidden behind 201 ordinary
+  LowIDs. Existing per-requester inline IPv6 handling is unchanged.
+- **Clear `SRV_TCPFLG_RELATEDSEARCH` (`0x0040`) in `OP_IDCHANGE` (issue #79):**
+  Replaced the magic `0x05DD` base mask with named TCP capability constants
+  summing to `0x059D`. All other flags (including NAT-T and IPv6 bits) are
+  unchanged.
+- **Refresh source endpoint on reoffer & invalidate cache (issue #86):**
+  `add_or_refresh_source*()` now replace the full `Source` record (updating
+  `ipv4`, `port`, and `complete`) instead of only `complete`, and
+  `SizedMerge::Merged` reports `endpoint_changed` so `add_file_with_source()`
+  invalidates `smart_sources` immediately when a returning publisher changes
+  IP or port. `remove_sources_of()` also batch-invalidates touched hashes.
+- **Retire displaced session shares on replacement login (issue #87):**
+  Extracted `retire_replaced_session()` in `connection.rs`, which releases the
+  replaced session's slot, retracts its stale `assigned_id`, and calls
+  `remove_sources_of()` for non-shared user hashes so old shares cannot
+  exhaust `soft_limit_files` for the replacement session. Shared hashes (#46),
+  independent publishers of the same file, and NAT-T/IPv6 reset behavior are
+  preserved.
+
+### Client TCP search capability negotiation (issue #77)
+
+- **Respect `CT_SERVER_FLAGS` `0x0001` / `0x0008` / `0x0100` on TCP search:**
+  - `CAPABLE_ZLIB` (`0x0001`): `Ed2kCodec` now gates outbound `0xD4`
+    compression on `compress_outbound`, set per connection at login.
+  - `CAPABLE_NEWTAGS` (`0x0008`): added `write_tag_legacy()`,
+    `write_tag_list_legacy()`, and `write_tag_list_with_format()` in
+    `proto::tags`, emitting classic `02 01 00 01` string tags and widened
+    `TYPE_UINT32` numeric tags when disabled, and accounting the #72
+    250,000-byte page budget against the actual encoded format.
+  - `CAPABLE_LARGEFILES` (`0x0100`): added `SearchReplyCaps`,
+    `search_by_hash_with_caps()`, `handle_search_with_caps()`, and
+    `take_search_result_page_with_caps()`, skipping files `> u32::MAX` before
+    ranking and in hash lookups when disabled. Modern clients advertising
+    `0x0109`+ receive identical wire output.
+
 ## 0.9.92
 
 ### Cross-server NAT callback over IPv6 (issue #70)

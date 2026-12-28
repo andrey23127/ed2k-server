@@ -2173,11 +2173,18 @@ impl ServerState {
                 .file_slab
                 .add_or_refresh_source_sized(&hash, size, src, &name)
             {
-                SizedMerge::Merged(Some(stored)) => {
-                    let published: Arc<str> = Arc::from(name.as_str());
-                    self.note_alias(hash, size, &stored, &published);
+                SizedMerge::Merged {
+                    alias,
+                    endpoint_changed,
+                } => {
+                    if endpoint_changed {
+                        self.smart_sources.invalidate(&hash);
+                    }
+                    if let Some(stored) = alias {
+                        let published: Arc<str> = Arc::from(name.as_str());
+                        self.note_alias(hash, size, &stored, &published);
+                    }
                 }
-                SizedMerge::Merged(None) => {}
                 SizedMerge::SizeMismatch(stored) => {
                     *self
                         .block_stats
@@ -2298,10 +2305,16 @@ impl ServerState {
             Some((_, set)) => set.into_iter().collect(),
             None => return,
         };
+        let mut touched_hashes: Vec<FileHash> = Vec::new();
         for fid in &file_ids {
             // Drop this user's source from the record (one shard lock). Returns
             // true when the file is now sourceless and should be evicted.
-            if self.file_slab.remove_user_source(*fid, user_hash) {
+            let (sourceless, removed_hash) =
+                self.file_slab.remove_user_source_with_hash(*fid, user_hash);
+            if let Some(h) = removed_hash {
+                touched_hashes.push(h);
+            }
+            if sourceless {
                 // Re-checked under the tombstone's own lock: another publisher
                 // may have added a source since the line above. Only a file
                 // actually tombstoned loses its keywords.
@@ -2310,6 +2323,7 @@ impl ServerState {
                 }
             }
         }
+        self.smart_sources.invalidate_hashes(&touched_hashes);
     }
 
     /// Remove a set of file hashes from the `user_files` reverse index. The

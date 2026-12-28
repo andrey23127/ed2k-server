@@ -205,15 +205,13 @@ pub const SRVFLG_SUPPORTCRYPT: u32 = 0x0800;
 /// | 0x0400 | TCPOBFUSCATION | handshake verified by capture against eMule/aMule |
 ///
 /// 0x0040 RELATEDSEARCH and 0x0080 TYPETAGINTEGER are TCP flags (OP_IDCHANGE,
-/// 0x05DD), not part of this UDP mask; eMule defines no UDP bit at either value.
-/// RELATEDSEARCH is advertised there and not implemented, deliberately. It is a
-/// real Lugdunum feature: `Is_related_search` (eserver decompile) recognises a
-/// search term literally beginning "related:", parses up to 32 `count:hash`
-/// pairs out of it, and rewrites the node to type 0x4F — so it is an ordinary
-/// search whose text has a special shape, not a separate opcode. Building it
-/// here is tractable (the user→files index already exists) but its value at this
-/// index size is unproven, and it would expose which publisher holds what.
-/// Documented rather than silently wrong; clearing the bit is one edit.
+/// 0x059D), not part of this UDP mask; eMule defines no UDP bit at either value.
+/// RELATEDSEARCH (0x0040) is cleared in OP_IDCHANGE (issue #79) because it is
+/// not implemented: in Lugdunum, `Is_related_search` recognises a search term
+/// literally beginning "related:", parses up to 32 `count:hash` pairs out of it,
+/// and rewrites the node to type 0x4F. Building it here would also expose
+/// which publisher holds what, so it stays off until privacy/cost limits are
+/// defined.
 ///
 /// Note 0x0004 has never been set. Whoever assembled the original mask left it
 /// out, and no client defines it either.

@@ -617,65 +617,73 @@ pub fn collect_candidate_terms(node: &SearchNode) -> Vec<Vec<String>> {
 ///   It went unnoticed because the test probe sent each word as its own tree
 ///   node — a shape no client produces for a conjunction.
 pub fn candidate_groups(node: &SearchNode) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = Vec::new();
-    for g in collect_candidate_terms(node) {
-        // ⚠ A STARRED WORD IS NOT A CANDIDATE CONSTRAINT. The reference server
-        //   excludes it from the keyword lookup and keeps it only as a filter;
-        //   demanding it as an exact token is what made `1080*` return nothing.
-        //   `evaluate` still applies it, so removing it here widens the
-        //   candidate set and never narrows it.
-        let g: Vec<String> = g
-            .iter()
-            .map(|t| without_starred_words(t))
-            .filter(|t| !t.is_empty())
-            .collect();
-        if g.is_empty() {
-            continue;
-        }
-        let is_or_group = g.len() > 1;
-        let toks: Vec<Vec<String>> = g
-            .iter()
-            .map(|t| {
-                crate::state::keyword_index::tokenize_search_term(t)
-                    .into_iter()
-                    .filter(|t| t != "*" && t != "**")
-                    .collect::<Vec<String>>()
-            })
-            .collect();
-        // ⚠ A GROUP OF ONE EXPANDS INTO SEVERAL GROUPS, NOT ONE BIGGER GROUP.
-        //   A single term "ubuntu linux bible" tokenises into three words that
-        //   must ALL match; in one group they would be alternatives, and the
-        //   candidate set would be the union of three common words over the
-        //   whole index — the regression that took the server from 3% to 92%
-        //   CPU while every result stayed correct.
-        if is_or_group {
-            let flat: Vec<String> = toks.into_iter().flatten().collect();
-            if !flat.is_empty() {
-                out.push(flat);
-            }
-        } else {
-            for t in toks.into_iter().flatten() {
-                out.push(vec![t]);
-            }
-        }
-    }
-    out
+    candidate_constraints(node).unwrap_or_default()
 }
 
-/// The term with its starred words removed; anchored and plain words kept.
-fn without_starred_words(t: &str) -> String {
-    term_parts(t)
-        .iter()
-        .filter(|part| match part {
-            TermPart::Word(w) => {
-                let (core, _, starred) = parse_markers(w);
-                !starred && !core.is_empty()
+/// Build safe exact-token candidate constraints for a subtree.
+///
+/// Returns `None` when the subtree has no exact-token superset that covers
+/// every file `evaluate` can accept (wildcard/prefix words like `bra*`,
+/// word-prefix anchors like `^bra`, metadata-only filters, or an `OR` where
+/// either branch is unconstrained). `AND` intersects available constraints;
+/// `OR` requires a usable constraint from *both* branches, otherwise leaving
+/// the `OR` unconstrained so an enclosing `AND` can still seed candidates
+/// (issue #75).
+fn candidate_constraints(node: &SearchNode) -> Option<Vec<Vec<String>>> {
+    match node {
+        SearchNode::Term(s) => {
+            let mut groups: Vec<Vec<String>> = Vec::new();
+            for part in term_parts(s) {
+                let toks = match part {
+                    TermPart::Word(w) => {
+                        let (core, anchored, starred) = parse_markers(w);
+                        if starred || anchored || core.is_empty() {
+                            continue;
+                        }
+                        crate::state::keyword_index::tokenize_search_term(core)
+                    }
+                    TermPart::Phrase(p) => crate::state::keyword_index::tokenize_search_term(p),
+                };
+                for t in toks {
+                    if t != "*" && t != "**" {
+                        groups.push(vec![t]);
+                    }
+                }
             }
-            TermPart::Phrase(_) => true,
-        })
-        .map(TermPart::text)
-        .collect::<Vec<String>>()
-        .join(" ")
+            if groups.is_empty() {
+                None
+            } else {
+                Some(groups)
+            }
+        }
+        SearchNode::Bool(BoolOp::And, l, r) => {
+            match (candidate_constraints(l), candidate_constraints(r)) {
+                (Some(mut a), Some(b)) => {
+                    a.extend(b);
+                    Some(a)
+                }
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        }
+        SearchNode::Bool(BoolOp::Not, l, _) => candidate_constraints(l),
+        SearchNode::Bool(BoolOp::Or, l, r) => {
+            let lg = candidate_constraints(l)?;
+            let rg = candidate_constraints(r)?;
+            let mut flat: Vec<String> = Vec::new();
+            for t in lg.into_iter().chain(rg).flatten() {
+                if !flat.contains(&t) {
+                    flat.push(t);
+                }
+            }
+            if flat.is_empty() {
+                None
+            } else {
+                Some(vec![flat])
+            }
+        }
+        SearchNode::Meta { .. } | SearchNode::Numeric { .. } => None,
+    }
 }
 
 fn walk_groups(node: &SearchNode, out: &mut Vec<Vec<String>>, in_negation: bool) {
@@ -748,28 +756,48 @@ fn walk_terms(node: &SearchNode, out: &mut Vec<String>, in_negation: bool) {
 // Shared by the numeric classifier and the string matcher, so the two cannot
 // disagree about what counts as a video.
 const AUDIO_EXT: &[&str] = &[
-    "mp3", "mp2", "m4a", "wav", "wma", "ogg", "flac", "aac", "ac3", "aif", "aiff", "ape", "mpc",
-    "mid", "midi", "ra", "wv", "opus",
+    "669", "aa", "aac", "aax", "ac3", "aif", "aifc", "aiff", "amf", "amr", "ams", "ape", "au",
+    "aud", "audio", "caf", "cda", "dbm", "dff", "dmf", "dsf", "dsm", "dts", "far", "flac", "it",
+    "m1a", "m2a", "m4a", "m4b", "mdl", "med", "mid", "midi", "mka", "mod", "mol", "mp1", "mp2",
+    "mp3", "mpa", "mpc", "mpp", "mtm", "nst", "oga", "ogg", "okt", "opus", "psm", "ptm", "ra",
+    "rmi", "s3m", "snd", "stm", "ult", "umx", "wav", "weba", "wma", "wow", "wv", "xm",
 ];
 const VIDEO_EXT: &[&str] = &[
-    "avi", "mpg", "mpeg", "mp4", "mkv", "wmv", "mov", "flv", "ogm", "m4v", "rm", "rmvb", "vob",
-    "asf", "divx", "xvid", "3gp", "ts", "m2ts", "webm", "mpe", "ifo",
+    "3g2", "3gp", "3gp2", "3gpp", "amv", "asf", "avi", "bik", "divx", "dvr-ms", "f4v", "flc",
+    "fli", "flic", "flv", "h264", "h265", "hdmov", "hevc", "ifo", "m1v", "m2t", "m2ts", "m2v",
+    "m4v", "mkv", "mov", "movie", "mp1v", "mp2v", "mp4", "mpe", "mpeg", "mpg", "mps", "mpv",
+    "mpv1", "mpv2", "mts", "mxf", "ogm", "ogv", "pva", "qt", "ram", "ratdvd", "rm", "rmm",
+    "rmvb", "rv", "rv9", "smil", "smk", "swf", "tp", "ts", "vid", "video", "vivo", "vob", "vp6",
+    "webm", "wm", "wmv", "xvid",
 ];
 const IMAGE_EXT: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "psd", "ico", "svg", "raw", "cr2",
-    "nef",
+    "apng", "arw", "avif", "bmp", "cr2", "cr3", "dcx", "dng", "emf", "gif", "heic", "heif", "ico",
+    "j2k", "jfif", "jp2", "jpe", "jpeg", "jpg", "jxl", "nef", "orf", "pct", "pcx", "pic", "pict",
+    "png", "psd", "psp", "raf", "raw", "rw2", "svg", "tga", "tif", "tiff", "wbmp", "webp", "wmf",
+    "wmp", "xcf", "xif", "xpm",
 ];
 const PROGRAM_EXT: &[&str] = &[
-    "exe", "msi", "bat", "com", "dll", "deb", "rpm", "dmg", "apk", "jar", "app", "bin", "run",
+    "apk", "app", "appimage", "appx", "bat", "bin", "cmd", "com", "cpl", "deb", "dll", "exe",
+    "flatpak", "hta", "jar", "js", "jse", "msc", "msi", "msix", "ps1", "psd1", "psm1", "rpm",
+    "run", "scr", "sh", "snap", "vbe", "vbs", "wsf", "wsh", "xpi",
 ];
 const DOCUMENT_EXT: &[&str] = &[
-    "doc", "docx", "pdf", "txt", "rtf", "odt", "xls", "xlsx", "ppt", "pptx", "epub", "mobi",
-    "djvu", "chm", "tex", "ods", "odp",
+    "azw", "azw3", "chm", "css", "csv", "diz", "djvu", "doc", "docm", "docx", "dot", "dotx",
+    "epub", "fb2", "hlp", "htm", "html", "json", "key", "kfx", "markdown", "md", "mobi", "nfo",
+    "numbers", "odp", "ods", "odt", "otp", "ots", "ott", "oxps", "pages", "pdf", "potx", "pps",
+    "ppsx", "ppt", "pptm", "pptx", "ps", "rtf", "stc", "sti", "stw", "sxc", "sxi", "sxw", "tex",
+    "text", "txt", "wri", "xls", "xlsm", "xlsx", "xlt", "xltx", "xml", "xps", "yaml", "yml",
 ];
 const ARCHIVE_EXT: &[&str] = &[
-    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "ace", "arj", "cab", "lzh", "z", "tgz", "zst",
+    "7z", "ace", "alz", "arc", "arj", "bz2", "cab", "cb7", "cba", "cbr", "cbt", "cbz", "gz",
+    "hqx", "lha", "lz", "lz4", "lzh", "lzma", "pak", "par", "par2", "rar", "sea", "sit", "sitx",
+    "tar", "tbz2", "tgz", "tlz", "txz", "uc2", "xz", "z", "zip", "zoo", "zst",
 ];
-const CDIMAGE_EXT: &[&str] = &["iso", "nrg", "cue", "img", "bin", "mdf", "ccd", "cdi"];
+const CDIMAGE_EXT: &[&str] = &[
+    "b5t", "b6t", "bin", "bwa", "bwi", "bws", "bwt", "ccd", "cdi", "cue", "daa", "dmg", "img",
+    "iso", "isz", "mdf", "mds", "mdx", "nrg", "qcow2", "sub", "toast", "uif", "vcd", "vdi", "vhd",
+    "vhdx", "vmdk", "wim",
+];
 
 /// eD2k numeric file-type IDs, as defined by eserver 17.6+ and mirrored in
 /// eMule's `EED2KFileType` (OtherFunctions.h:442). These are what the
@@ -847,6 +875,7 @@ fn file_type_matches(name_lower: &str, type_value: &str) -> bool {
         "doc" => DOCUMENT_EXT.contains(&ext),
         "arc" => ARCHIVE_EXT.contains(&ext),
         "iso" => CDIMAGE_EXT.contains(&ext),
+        "emulecollection" => ext == "emulecollection",
         // Unknown category — don't filter the file out.
         _ => true,
     }
@@ -1531,6 +1560,49 @@ mod filetype_tests {
     }
 
     #[test]
+    fn extended_common_extensions_match_issue_82() {
+        use ed2k_file_type as t;
+        for (name, id, cat, wrong) in [
+            ("sample.m4b", t::AUDIO, "audio", "video"),
+            ("sample.heic", t::IMAGE, "image", "audio"),
+            ("sample.html", t::DOCUMENT, "doc", "image"),
+            ("sample.cbz", t::ARCHIVE, "arc", "doc"),
+            ("sample.mp3", t::AUDIO, "audio", "video"),
+            ("sample.dmg", t::CDIMAGE, "iso", "arc"),
+        ] {
+            assert_eq!(ed2k_file_type_id(name), id, "{name} id");
+            assert!(file_type_matches(name, cat), "{name} should match {cat}");
+            assert!(!file_type_matches(name, wrong), "{name} should not match {wrong}");
+        }
+        assert!(file_type_matches("sample.cbz", "pro"), "archive folds to Pro");
+        assert!(file_type_matches("sample.dmg", "pro"), "cdimage folds to Pro");
+    }
+
+    #[test]
+    fn emulecollection_filter_is_selective_issue_83() {
+        use ed2k_file_type as t;
+        assert_eq!(ed2k_file_type_id("sample.emulecollection"), t::EMULECOLLECTION);
+        assert!(file_type_matches("sample.emulecollection", "emulecollection"));
+        assert!(!file_type_matches("sample.zip", "emulecollection"));
+        assert!(!file_type_matches("sample.mp3", "emulecollection"));
+        // Mixed-case via evaluate (folds both name and value).
+        let tree = SearchNode::Bool(
+            BoolOp::And,
+            Box::new(SearchNode::Term("sample".into())),
+            Box::new(SearchNode::Meta {
+                tag_name: SearchTag::Id(0x03),
+                value: "EmuleCollection".into(),
+            }),
+        );
+        let q = prepare(&tree);
+        assert!(evaluate_prepared(&q, "sample.emulecollection", &FileFacts::sized(100)));
+        assert!(!evaluate_prepared(&q, "sample.zip", &FileFacts::sized(100)));
+        assert!(!evaluate_prepared(&q, "sample.mp3", &FileFacts::sized(100)));
+        // Unknown type strings remain permissive.
+        assert!(file_type_matches("sample.mp3", "unknowncat"));
+    }
+
+    #[test]
     fn search_with_filetype_meta() {
         // Tree: AND( Term("ubuntu"), Meta{tag=[0x03], value="Iso"} )
         // File "ubuntu-22.04.iso" should match: name has "ubuntu" + ext "iso"
@@ -1970,11 +2042,66 @@ mod markers_are_per_word {
     }
 
     #[test]
-    fn an_anchored_word_is_still_looked_up() {
+    fn an_anchored_word_is_not_forced_as_an_exact_lookup() {
+        // Issue #75: `^bra` matches `bravo` via word-prefix, while `"bra"` is
+        // not a posting in the keyword index. Leaving it out of candidate
+        // constraints keeps `evaluate` enforcing the anchor without losing
+        // prefix matches.
         assert_eq!(
             candidate_groups(&t("mark ^dvdrip")),
-            vec![vec!["mark".to_string()], vec!["dvdrip".to_string()]]
+            vec![vec!["mark".to_string()]]
         );
+        assert!(candidate_groups(&t("^bra")).is_empty());
+        assert!(candidate_groups(&t("bra*")).is_empty());
+    }
+
+    #[test]
+    fn or_with_unconstrained_branch_does_not_drop_matches_issue_75() {
+        let and = |a, b| SearchNode::Bool(BoolOp::And, Box::new(a), Box::new(b));
+        let or = |a, b| SearchNode::Bool(BoolOp::Or, Box::new(a), Box::new(b));
+        let size_gt = |v| SearchNode::Numeric {
+            tag_name: SearchTag::Id(0x02),
+            op: CmpOp::Gt,
+            value: v,
+        };
+
+        // Exact OR still produces one OR group.
+        assert_eq!(
+            candidate_groups(&and(t("alpha"), or(t("delta"), t("bravo")))),
+            vec![
+                vec!["alpha".to_string()],
+                vec!["delta".to_string(), "bravo".to_string()]
+            ]
+        );
+        // Starred, anchored, or metadata-only OR branch leaves the OR
+        // unconstrained so `alpha` seeds the candidates (both branch orders).
+        for q in [
+            and(t("alpha"), or(t("delta"), t("bra*"))),
+            and(t("alpha"), or(t("bra*"), t("delta"))),
+            and(t("alpha"), or(t("delta"), t("^bra"))),
+            and(t("alpha"), or(t("^bra"), t("delta"))),
+            and(t("alpha"), or(t("delta"), size_gt(100))),
+            and(t("alpha"), or(size_gt(100), t("delta"))),
+        ] {
+            assert_eq!(candidate_groups(&q), vec![vec!["alpha".to_string()]]);
+            assert!(evaluate(&q, "alpha bravo.txt", 12_345));
+            assert!(evaluate(&q, "alpha delta.txt", 12_345));
+        }
+        // Mixed branch (exact term + wildcard) OR exact term stays constrained.
+        let mixed = and(t("alpha"), or(and(t("bravo"), t("bra*")), t("delta")));
+        assert_eq!(
+            candidate_groups(&mixed),
+            vec![
+                vec!["alpha".to_string()],
+                vec!["bravo".to_string(), "delta".to_string()]
+            ]
+        );
+        assert!(evaluate(&mixed, "alpha bravo.txt", 12_345));
+        assert!(evaluate(&mixed, "alpha delta.txt", 12_345));
+        // Standalone OR with an unconstrained branch returns empty groups
+        // (preserving the bounded work policy for unindexed searches).
+        assert!(candidate_groups(&or(t("delta"), t("bra*"))).is_empty());
+        assert!(candidate_groups(&or(t("delta"), t("^bra"))).is_empty());
     }
 
     #[test]

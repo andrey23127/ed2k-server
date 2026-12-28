@@ -348,6 +348,25 @@ impl SmartSourcesCache {
         stale.remove(&(*hash, true));
     }
 
+    /// Invalidate cached entries for many hashes under one lock acquisition
+    /// (issues #86, #87).
+    pub fn invalidate_hashes(&self, hashes: &[[u8; 16]]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let mut map = self.map.lock().unwrap();
+        for h in hashes {
+            map.remove(&(*h, false));
+            map.remove(&(*h, true));
+        }
+        drop(map);
+        let mut stale = self.stale.lock().unwrap();
+        for h in hashes {
+            stale.remove(&(*h, false));
+            stale.remove(&(*h, true));
+        }
+    }
+
     /// Number of fresh entries, the ones that can be served. Intended for
     /// stats/metrics, not correctness.
     pub fn len(&self) -> usize {

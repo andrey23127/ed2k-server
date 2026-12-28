@@ -410,6 +410,72 @@ pub fn write_tag_list(out: &mut BytesMut, tags: &[Tag]) {
     }
 }
 
+/// Write a tag in classic (non-NEWTAGS) eD2k format (issue #77):
+/// - no `TYPE_NEWTAG_BIT` (0x80),
+/// - no `TYPE_STR1..16` compact strings (always `TYPE_STRING` + u16 len),
+/// - narrow integers (`U8`/`U16`) widened to `TYPE_UINT32` (u32 LE),
+/// - tag name always u16-LE length-prefixed (1-byte IDs become `01 00 <id>`).
+pub fn write_tag_legacy(out: &mut BytesMut, tag: &Tag) {
+    let type_byte = match &tag.value {
+        TagValue::Hash16(_) => TYPE_HASH,
+        TagValue::String(_) => TYPE_STRING,
+        TagValue::U8(_) | TagValue::U16(_) | TagValue::U32(_) => TYPE_UINT32,
+        TagValue::U64(_) => TYPE_UINT64,
+        TagValue::Float(_) => TYPE_FLOAT,
+        TagValue::Bool(_) => TYPE_BOOL,
+        TagValue::Blob(_) => TYPE_BLOB,
+    };
+
+    out.put_u8(type_byte);
+
+    match &tag.name {
+        TagName::Byte(b) => {
+            out.put_u16_le(1);
+            out.put_u8(*b);
+        }
+        TagName::Str(s) => {
+            out.put_u16_le(s.len() as u16);
+            out.put_slice(s.as_bytes());
+        }
+    }
+
+    match &tag.value {
+        TagValue::String(s) => {
+            out.put_u16_le(s.len() as u16);
+            out.put_slice(s.as_bytes());
+        }
+        TagValue::U8(v) => out.put_u32_le(*v as u32),
+        TagValue::U16(v) => out.put_u32_le(*v as u32),
+        TagValue::U32(v) => out.put_u32_le(*v),
+        TagValue::U64(v) => out.put_u64_le(*v),
+        TagValue::Float(v) => out.put_f32_le(*v),
+        TagValue::Bool(v) => out.put_u8(if *v { 1 } else { 0 }),
+        TagValue::Blob(b) => {
+            out.put_u32_le(b.len() as u32);
+            out.put_slice(b);
+        }
+        TagValue::Hash16(h) => out.put_slice(h),
+    }
+}
+
+/// Write a tag list in classic (non-NEWTAGS) eD2k format.
+pub fn write_tag_list_legacy(out: &mut BytesMut, tags: &[Tag]) {
+    out.put_u32_le(tags.len() as u32);
+    for t in tags {
+        write_tag_legacy(out, t);
+    }
+}
+
+/// Write a tag list using compact NEWTAGS (`new_tags = true`) or classic format
+/// (`new_tags = false`, issue #77).
+pub fn write_tag_list_with_format(out: &mut BytesMut, tags: &[Tag], new_tags: bool) {
+    if new_tags {
+        write_tag_list(out, tags);
+    } else {
+        write_tag_list_legacy(out, tags);
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
