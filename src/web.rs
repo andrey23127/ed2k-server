@@ -1844,6 +1844,8 @@ async fn api_media_stats(State(s): State<WebState>) -> Json<serde_json::Value> {
         "bitrate": m.bitrate.load(Relaxed),
         "codec": m.codec.load(Relaxed),
         "artist_album_title": m.artist_album_title.load(Relaxed),
+        "file_rating": m.file_rating.load(Relaxed),
+        "file_rating_invalid": m.file_rating_invalid.load(Relaxed),
         "codec_bytes": m.codec_bytes.load(Relaxed),
         "distinct_codecs": distinct,
         "codecs_overflow": m.codecs_overflow.load(Relaxed),

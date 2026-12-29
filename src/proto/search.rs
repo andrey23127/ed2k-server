@@ -803,6 +803,12 @@ const CDIMAGE_EXT: &[&str] = &[
 /// eMule's `EED2KFileType` (OtherFunctions.h:442). These are what the
 /// `SRV_TCPFLG_TYPETAGINTEGER` capability bit promises: `FT_FILETYPE` delivered
 /// as an integer rather than as the older "Video"/"Audio" strings.
+///
+/// Server→client TCP and UDP search replies emit these stable IDs (`ANY` = 0
+/// is omitted), separate from the client→server `OFFERFILES` mapping (1–5,
+/// with archives/disc images folded to 4 by stock eMule/aMule). String search
+/// predicates (`Pro` = Program|Archive|CD image, explicit `Arc`/`Iso`/
+/// `EmuleCollection`) remain unchanged (issue #84).
 pub mod ed2k_file_type {
     pub const ANY: u32 = 0;
     pub const AUDIO: u32 = 1;

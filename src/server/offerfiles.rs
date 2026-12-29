@@ -6,7 +6,10 @@
 
 use crate::filter::FilterResult;
 use crate::proto::{
-    opcodes::{FT_FILENAME, FT_FILESIZE, FT_FILESIZE_HI, SELF_INCOMPLETE_ID, SELF_INCOMPLETE_PORT},
+    opcodes::{
+        FT_FILENAME, FT_FILERATING, FT_FILESIZE, FT_FILESIZE_HI, SELF_INCOMPLETE_ID,
+        SELF_INCOMPLETE_PORT,
+    },
     tags::{read_tag_list, TagName},
 };
 use crate::state::{ClientHandle, ServerState};
@@ -35,6 +38,11 @@ pub struct MediaTags {
     /// Normalised as stored (`CodecTable::normalise`).
     pub codec: Option<String>,
     pub artist_album_title: bool,
+    /// `FT_FILERATING` (0xF7) carried a valid rating integer in 1..=5
+    /// (telemetry only for issue #81 — not stored per file).
+    pub file_rating_valid: bool,
+    /// `FT_FILERATING` (0xF7) was present with an invalid/non-integer value.
+    pub file_rating_other: bool,
 }
 
 impl MediaTags {
@@ -124,6 +132,13 @@ pub fn parse_offerfiles(payload: &[u8]) -> Result<Vec<OfferedFile>> {
                     FT_FILESIZE_HI => {
                         if let Some(v) = tag.as_u32() {
                             size_hi = v;
+                        }
+                    }
+                    FT_FILERATING => {
+                        if tag.as_u32().is_some_and(|v| (1..=5).contains(&v)) {
+                            media.file_rating_valid = true;
+                        } else {
+                            media.file_rating_other = true;
                         }
                     }
                     _ => {}
@@ -860,5 +875,38 @@ mod string_size_tests {
             state.file_slab.get_by_hash(&[3; 16]).unwrap().name().len(),
             604
         );
+    }
+
+    #[test]
+    fn file_rating_0xf7_is_counted_without_affecting_with_any_issue_81() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let build = |hash_b: u8, rating: Option<u8>| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+            p.extend_from_slice(&[hash_b; 16]);
+            p.extend_from_slice(&SELF_COMPLETE_ID.to_le_bytes());
+            p.extend_from_slice(&SELF_COMPLETE_PORT.to_le_bytes());
+            let tag_count: u32 = if rating.is_some() { 3 } else { 2 };
+            p.extend_from_slice(&tag_count.to_le_bytes());
+            // FT_FILENAME = "a.bin"
+            p.extend_from_slice(&[0x95, FT_FILENAME]);
+            p.extend_from_slice(b"a.bin");
+            // FT_FILESIZE = 100
+            p.extend_from_slice(&[0x89, FT_FILESIZE, 100]);
+            if let Some(r) = rating {
+                p.extend_from_slice(&[0x89, FT_FILERATING, r]);
+            }
+            p
+        };
+        let stats = crate::state::MediaOfferStats::default();
+        for (i, r) in [(1, Some(4)), (2, Some(0)), (3, Some(6)), (4, None)] {
+            let files = parse_offerfiles(&build(i, r)).unwrap();
+            assert_eq!(files.len(), 1);
+            stats.note(&files[0].media);
+        }
+        assert_eq!(stats.files.load(Relaxed), 4);
+        assert_eq!(stats.with_any.load(Relaxed), 0);
+        assert_eq!(stats.file_rating.load(Relaxed), 1);
+        assert_eq!(stats.file_rating_invalid.load(Relaxed), 2);
     }
 }

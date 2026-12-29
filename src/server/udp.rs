@@ -21,8 +21,9 @@ use crate::proto::{
     search::{
         collect_terms, evaluate_prepared, parse as parse_search, uses_complete_sources,
     },
-    tags::{write_tag_list, Tag, TagValue},
+    tags::{read_tag, write_tag_list_with_format, Tag, TagName, TagValue},
 };
+use crate::server::search::SearchReplyCaps;
 use crate::state::ServerState;
 use anyhow::Result;
 use bytes::{BufMut, BytesMut};
@@ -253,7 +254,21 @@ mod searchreq_tests {
 ///
 /// Returns `None` if the tag section is malformed or runs past the end, so a
 /// truncated or hostile frame is dropped rather than parsed as a tree.
-fn strip_searchreq3_tags(payload: &[u8]) -> Option<&[u8]> {
+/// Option tag carried in `OP_GLOBSEARCHREQ3` (0x90) before the search tree.
+/// Bit 0 (`SRVCAP_UDP_NEWTAGS_LARGEFILES = 0x01`) selects compact tags and
+/// >4 GiB results; clients like eMuleQt may OR higher bits into the same tag.
+const CT_SERVER_UDPSEARCH_FLAGS: u8 = 0x0E;
+const SRVCAP_UDP_NEWTAGS_LARGEFILES: u32 = 0x01;
+
+/// Parse the leading tag set from an `OP_GLOBSEARCHREQ3` (0x90) payload,
+/// returning the remaining search expression tree and the negotiated reply
+/// capabilities (issue #78).
+///
+/// Uses `proto::tags::read_tag` directly (fixing the legacy `skip_one_tag`
+/// mismatch on 0x08/0x0A and decoding both compact and classic integer
+/// encodings of `0x0E`). Returns `None` if the tag section is truncated,
+/// exceeds 16 tags, or contains an unsupported tag type.
+fn parse_searchreq3(payload: &[u8]) -> Option<(&[u8], SearchReplyCaps)> {
     if payload.len() < 4 {
         return None;
     }
@@ -265,52 +280,28 @@ fn strip_searchreq3_tags(payload: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let mut rest = &payload[4..];
+    let mut opt_0e: u32 = 0;
     for _ in 0..count {
-        rest = skip_one_tag(rest)?;
+        let tag = read_tag(&mut rest).ok()?;
+        if tag.name == TagName::Byte(CT_SERVER_UDPSEARCH_FLAGS) {
+            if let Some(v) = tag.as_u32().or_else(|| tag.as_u64().map(|v| v as u32)) {
+                opt_0e = v;
+            }
+        }
     }
-    Some(rest)
+    let modern = (opt_0e & SRVCAP_UDP_NEWTAGS_LARGEFILES) != 0;
+    Some((
+        rest,
+        SearchReplyCaps {
+            new_tags: modern,
+            large_files: modern,
+        },
+    ))
 }
 
-/// Advance past one eD2k tag, returning the remainder.
-///
-/// Only the shapes that appear in a 0x90 option set are handled; anything else
-/// yields `None`, which drops the frame. That is deliberate — guessing at an
-/// unknown tag's length would resynchronise the parser at an arbitrary offset
-/// and turn a malformed frame into a plausible-looking search.
-fn skip_one_tag(buf: &[u8]) -> Option<&[u8]> {
-    let (&type_byte, rest) = buf.split_first()?;
-    // High bit set = "new tag" form: a single-byte name follows instead of a
-    // length-prefixed string.
-    let short_name = type_byte & 0x80 != 0;
-    let ttype = type_byte & 0x7F;
-    let rest = if short_name {
-        rest.get(1..)?
-    } else {
-        if rest.len() < 2 {
-            return None;
-        }
-        let name_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
-        rest.get(2 + name_len..)?
-    };
-    let value_len = match ttype {
-        0x02 => {
-            // string: u16 length prefix
-            if rest.len() < 2 {
-                return None;
-            }
-            2 + u16::from_le_bytes([rest[0], rest[1]]) as usize
-        }
-        0x03 => 4, // u32
-        0x04 => 4, // float
-        0x08 => 4, // u32 (alt)
-        0x09 => 1, // u8
-        0x0A => 2, // u16
-        0x0B => 8, // u64
-        // 0x11..=0x20: inline short string, length encoded in the type byte.
-        t if (0x11..=0x20).contains(&t) => (t - 0x10) as usize,
-        _ => return None,
-    };
-    rest.get(value_len..)
+#[cfg(test)]
+fn strip_searchreq3_tags(payload: &[u8]) -> Option<&[u8]> {
+    parse_searchreq3(payload).map(|(tree, _)| tree)
 }
 
 /// The TCP port of the server a 0x97 came from; see
@@ -1377,13 +1368,25 @@ impl UdpServer {
             OP_SERVER_DESC_REQ => self.handle_server_desc(payload, peer, obf).await,
             // A peer server's answer to our own 0xA2 (Peers tab).
             OP_SERVER_DESC_RES => self.handle_server_desc_res(payload, peer),
-            // 0x92 and 0x98 carry the same payload — a bare expression tree. See
-            // the note on OP_GLOB_SEARCHREQ2.
-            OP_GLOB_SEARCHREQ | OP_GLOB_SEARCHREQ2 => self.handle_search(payload, peer, obf).await,
-            // 0x90 carries a leading tag set before the expression tree; 0x98
-            // does not. See strip_searchreq3_tags.
-            OP_GLOB_SEARCHREQ3 => match strip_searchreq3_tags(payload) {
-                Some(tree) => self.handle_search(tree, peer, obf).await,
+            // 0x92 and 0x98 carry the same payload — a bare expression tree
+            // with no option tag set, so both use classic tags and <= 4 GiB
+            // results (issue #78).
+            OP_GLOB_SEARCHREQ | OP_GLOB_SEARCHREQ2 => {
+                self.handle_search(
+                    payload,
+                    peer,
+                    obf,
+                    SearchReplyCaps {
+                        new_tags: false,
+                        large_files: false,
+                    },
+                )
+                .await
+            }
+            // 0x90 carries a leading tag set before the expression tree;
+            // option 0x0E bit 0 selects compact tags and >4 GiB results.
+            OP_GLOB_SEARCHREQ3 => match parse_searchreq3(payload) {
+                Some((tree, caps)) => self.handle_search(tree, peer, obf, caps).await,
                 None => {
                     debug!(ip = %peer.ip(), "0x90: malformed tag set — dropping");
                     Ok(())
@@ -1815,7 +1818,8 @@ impl UdpServer {
             //   [32..34] portUDPobf  (our TCP port + 14 = udpsockobf)
             //   [34..36] portTCPobf  (our TCP port + 12 = obfpingport)
             //   [36..40] ServerKey   ← THE KEY FIELD
-            //   [40..44] our_ip      (network byte order, per Lugdunum)
+            //   [40..44] requester_ip (network byte order, IPv4 peers only;
+            //                          omitted for pure IPv6 — issue #85)
             out.put_u32_le(max_conn);
             out.put_u32_le(soft);
             out.put_u32_le(hard);
@@ -1852,19 +1856,12 @@ impl UdpServer {
                 crate::proto::server_obfuscation::ip_obfuscate_addr(&self.seckey, peer.ip());
             out.put_u32_le(our_server_key);
 
-            // Trailer: our own public IP (network byte order). Matches what
-            // captured Lugdunum 0x97 extended replies put here.
-            let our_ip: std::net::Ipv4Addr = self
-                .cfg
-                .server
-                .this_ip
-                .parse()
-                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
-
-            // Our IP — Lugdunum embeds the recipient's view of the
-            // sender's IP here. Using our own public IP matches what
-            // captured Lugdunum replies do.
-            out.extend_from_slice(&our_ip.octets());
+            // Trailer (issue #85): requester's observed IPv4 (network byte
+            // order), matching Lugdunum 17.14/17.15, eNode-go, and eMuleQt.
+            // Omitted for pure IPv6 requesters (40-byte payload).
+            if let Some(octets) = servstat_requester_ipv4(peer.ip()) {
+                out.extend_from_slice(&octets);
+            }
 
             // Save seed's challenge for gossip Phase 3 to echo in its own
             // unsolicited obf 0x97. Lugdunum's 0x97 handler rejects any
@@ -1982,10 +1979,11 @@ impl UdpServer {
     /// The 0xa5 byte identifies this as a TCP+12 (obfpingport) channel reply,
     /// which is exactly what Lugdunum logs as `(ServerKey=0xXX,a5)`.
     ///
-    /// The 44-byte payload mirrors what we send in `handle_servstat` for a
-    /// plain server probe: 8 stat fields + portUDPobf + portTCPobf +
-    /// ServerKey + our_ip. That gives the peer everything it needs to mark
-    /// us as a verified obfuscation-capable server.
+    /// The payload mirrors what we send in `handle_servstat` for a plain
+    /// server probe: 8 stat fields + portUDPobf + portTCPobf + ServerKey
+    /// [+ requester_ip for IPv4 peers; omitted for IPv6, issue #85]. That
+    /// gives the peer everything it needs to mark us as a verified
+    /// obfuscation-capable server.
     /// An obfuscated datagram no key decodes, from an address that has a
     /// session here. For a NAT-T client that is the question in #40: a
     /// keepalive obfuscated with a server key fetched for another address
@@ -2161,12 +2159,6 @@ impl UdpServer {
         // doesn't carry a separate challenge in the OBF ping wire format.
         let challenge = random_part;
 
-        let our_ip: std::net::Ipv4Addr = self
-            .cfg
-            .server
-            .this_ip
-            .parse()
-            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
         // ServerKey: IPObfuscate(my_seckey, PEER_ip) — peer-specific, see
         // long comment in handle_servstat. Peer will use this key to encrypt
         // obfuscated UDP back to our :4675; we decrypt by recomputing the
@@ -2185,7 +2177,7 @@ impl UdpServer {
         inner.put_u32_le(hard);
         inner.put_u32_le(pingflg);
         inner.put_u32_le(lowid);
-        // Trailer: portUDPobf, portTCPobf, ServerKey, our_ip (network order).
+        // Trailer: portUDPobf, portTCPobf, ServerKey [, requester_ip for IPv4].
         // portUDPobf = TCP+14 (udpsockobf — a real UDP listener).
         // portTCPobf = tcp_port: obfuscation is auto-detected on our MAIN TCP
         //   listener, so that is where obfuscated clients connect. It must NOT be
@@ -2197,7 +2189,9 @@ impl UdpServer {
         inner.put_u16_le(tcp_port.wrapping_add(14));
         inner.put_u16_le(tcp_port);
         inner.put_u32_le(our_server_key);
-        inner.extend_from_slice(&our_ip.octets());
+        if let Some(octets) = servstat_requester_ipv4(peer.ip()) {
+            inner.extend_from_slice(&octets);
+        }
 
         // Wrap with the TCP+12 obfuscation (key = peer's random_part, obfbyte = 0xa5).
         // Random rng_seed for salt/padding — the only thing that matters for
@@ -2791,6 +2785,7 @@ impl UdpServer {
         payload: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        caps: SearchReplyCaps,
     ) -> Result<()> {
         let tree = match parse_search(payload) {
             Ok(t) => t,
@@ -2819,13 +2814,14 @@ impl UdpServer {
             };
             let st = Arc::clone(&state);
             let Some(ranked) =
-                crate::admission::run_search(permit, move || udp_search_ranked(&st, tree)).await
+                crate::admission::run_search(permit, move || udp_search_ranked(&st, tree, caps))
+                    .await
             else {
                 return;
             };
             let mut sent = 0;
             for entry in ranked {
-                let out = udp_search_datagram(&state, &entry);
+                let out = udp_search_datagram(&state, &entry, caps.new_tags);
                 if send_reply(&socket, &out, peer, obf).await.is_err() {
                     break;
                 }
@@ -2843,9 +2839,10 @@ impl UdpServer {
 fn udp_search_ranked(
     state: &ServerState,
     tree: crate::proto::search::SearchNode,
+    caps: SearchReplyCaps,
 ) -> Vec<crate::state::file_id::FileRecord> {
     // `ed2k::HASH` and the like: one file by hash, as over TCP.
-    if let Some(found) = crate::server::search::search_by_hash(state, &tree) {
+    if let Some(found) = crate::server::search::search_by_hash_with_caps(state, &tree, caps) {
         return found;
     }
     // Same unknown-word rewrite as the TCP path, applied before anything
@@ -2942,6 +2939,11 @@ fn udp_search_ranked(
                 if entry.sources.is_empty() {
                     return None;
                 }
+                // Issue #78: exclude >4 GiB files before top-10 ranking when
+                // the request did not negotiate large-file UDP support.
+                if !caps.large_files && entry.size > u32::MAX as u64 {
+                    return None;
+                }
                 // Folded, exactly as the TCP path does. The two must agree or a
                 // query answered by one channel and not the other becomes a
                 // protocol-dependent result set.
@@ -2996,7 +2998,11 @@ fn udp_search_ranked(
 }
 
 /// One OP_GLOB_SEARCHRES datagram for one file.
-fn udp_search_datagram(state: &ServerState, entry: &crate::state::file_id::FileRecord) -> BytesMut {
+fn udp_search_datagram(
+    state: &ServerState,
+    entry: &crate::state::file_id::FileRecord,
+    new_tags: bool,
+) -> BytesMut {
     let hash = entry.hash;
     // One file per UDP datagram
     let mut out = BytesMut::new();
@@ -3039,7 +3045,7 @@ fn udp_search_datagram(state: &ServerState, entry: &crate::state::file_id::FileR
         tags.push(Tag::byte(FT_FILETYPE, TagValue::uint(ftype)));
     }
     crate::server::search::push_media_tags(state, &hash, &mut tags);
-    write_tag_list(&mut out, &tags);
+    write_tag_list_with_format(&mut out, &tags, new_tags);
     out
 }
 
@@ -3051,23 +3057,15 @@ const OP_GLOB_SERVSTATREQ: u8 = 0x96;
 const OP_SERVER_DESC_REQ: u8 = 0xA2;
 const OP_GLOB_SEARCHREQ: u8 = 0x98;
 const OP_GLOB_SEARCHREQ3: u8 = 0x90;
-/// Middle rung of eMule's three-way UDP search ladder.
+/// Middle rung of the three-way UDP search ladder (stock eMule, aMule, eMuleQt).
 ///
-/// Payload is IDENTICAL to `OP_GLOB_SEARCHREQ` (0x98) — a bare expression tree,
-/// no tag set. The only difference is that 0x92 permits 64-bit file sizes.
-/// eMule picks between the three in `SearchResultsWnd.cpp`:
-///
-/// ```text
-///   SupportsLargeFilesUDP() && (udp_flags & SRV_UDPFLG_EXT_GETFILES) -> 0x90
-///   udp_flags & SRV_UDPFLG_EXT_GETFILES                              -> 0x92
-///   otherwise                                                        -> 0x98
-/// ```
-///
-/// We advertise EXT_GETFILES, so clients that land on the middle rung sent us
-/// 0x92 and got silence: a live capture caught 114 of them, from four peers,
-/// each retrying the same query unanswered. Routing it to the same handler as
-/// 0x98 is the whole fix — the alternative, dropping the capability bit, would
-/// push those clients down to 0x98 and lose large-file search for no reason.
+/// Payload is a bare expression tree with no option tag set, identical to
+/// `OP_GLOB_SEARCHREQ` (0x98). Modern clients send `OP_GLOB_SEARCHREQ3` (0x90)
+/// with tag `0x0E` bit 0 set whenever the server advertises both
+/// `EXT_GETFILES` and `LARGEFILES`, and fall back to `0x92`/`0x98` only when
+/// `LARGEFILES` is absent. Both `0x98` and `0x92` therefore use classic tags
+/// and skip >4 GiB results, while `NODE_NUMERIC64` expressions still parse
+/// cleanly (issue #78).
 const OP_GLOB_SEARCHREQ2: u8 = 0x92;
 // NAT-traversal: client→server UDP keepalive carrying the sender's userhash.
 // Lets us record the client's external (post-NAT) UDP port for hole punching.
@@ -3080,6 +3078,20 @@ fn sender_sock_of(peer: SocketAddr) -> std::net::SocketAddrV4 {
     match canon_ip(peer.ip()) {
         std::net::IpAddr::V4(v4) => std::net::SocketAddrV4::new(v4, peer.port()),
         _ => std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, peer.port()),
+    }
+}
+
+/// Optional 4-byte IPv4 trailer appended at payload offset 40..44 of
+/// extended/crypt-ping `OP_GLOBSERVSTATRES` (0x97) replies (issue #85).
+///
+/// Matches Lugdunum 17.14/17.15, eNode-go, and eMuleQt: echoes the
+/// requester's observed IPv4 address (network byte order) for IPv4 peers
+/// (including IPv4-mapped IPv6), and omits the trailer (40-byte payload)
+/// for pure IPv6 peers. aMule stops reading at byte 40 for both IPv4/IPv6.
+fn servstat_requester_ipv4(peer_ip: std::net::IpAddr) -> Option<[u8; 4]> {
+    match canon_ip(peer_ip) {
+        std::net::IpAddr::V4(v4) => Some(v4.octets()),
+        std::net::IpAddr::V6(_) => None,
     }
 }
 
@@ -3325,7 +3337,11 @@ mod udp_ranking_tests {
     #[test]
     fn best_sourced_first_and_withheld_never_served() {
         let st = state();
-        let out = udp_search_ranked(&st, crate::proto::search::SearchNode::Term("holiday".into()));
+        let out = udp_search_ranked(
+            &st,
+            crate::proto::search::SearchNode::Term("holiday".into()),
+            SearchReplyCaps::MODERN,
+        );
         let got: Vec<usize> = out.iter().map(|r| r.sources.len()).collect();
         // 15 is withheld; the ten best of the rest, best first.
         assert_eq!(got, (5..=14).rev().collect::<Vec<_>>());
@@ -3824,9 +3840,10 @@ mod registration_tests {
             .expect("reply must decrypt with random_part + 0xA5");
         assert_eq!(inner[0], PROTO_EDONKEY);
         assert_eq!(inner[1], OP_GLOB_SERVSTATRES);
-        // Payload: 8 * u32 (32B) + portUDPobf(2) + portTCPobf(2) + ServerKey(4) + our_ip(4)
+        // Payload: 8 * u32 (32B) + portUDPobf(2) + portTCPobf(2) + ServerKey(4)
+        // (40B total; requester IPv4 trailer omitted for pure IPv6, issue #85)
         let pl = &inner[2..];
-        assert_eq!(pl.len(), 44);
+        assert_eq!(pl.len(), 40);
         assert_eq!(u32::from_le_bytes(pl[0..4].try_into().unwrap()), random_part);
         let announced_udp_obf = u16::from_le_bytes(pl[32..34].try_into().unwrap());
         assert_eq!(announced_udp_obf, cfg.network.tcp_port.wrapping_add(14));
@@ -3834,7 +3851,8 @@ mod registration_tests {
         let expected_key = ip_obfuscate_addr(&seckey, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
         assert_eq!(server_key, expected_key);
 
-        // 2. Extended plain 0x96 (0x55AA marker) over IPv6 returns the same /64 ServerKey.
+        // 2. Extended plain 0x96 (0x55AA marker) over IPv6 returns the same /64 ServerKey
+        //    and omits the 4-byte IPv4 trailer (42 bytes total on the wire).
         let stat_req = [PROTO_EDONKEY, 0x96, 0x01, 0x00, 0xAA, 0x55];
         client.send_to(&stat_req, obf_addr).await.unwrap();
         let (n2, _) = tokio::time::timeout(
@@ -3845,7 +3863,7 @@ mod registration_tests {
         .expect("servstat reply timeout")
         .unwrap();
         assert_eq!(&buf[..2], &[PROTO_EDONKEY, OP_GLOB_SERVSTATRES]);
-        assert_eq!(n2, 46);
+        assert_eq!(n2, 42);
         assert_eq!(
             u32::from_le_bytes(buf[38..42].try_into().unwrap()),
             expected_key
@@ -4217,6 +4235,240 @@ mod registration_tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn parse_searchreq3_decodes_option_0e_bit0_issue_78() {
+        let tree: &[u8] = &[0x01, 0x04, 0x00, b'h', b'u', b'g', b'e'];
+        let mk = |tags: &[u8], count: u32| {
+            let mut v = Vec::from(count.to_le_bytes());
+            v.extend_from_slice(tags);
+            v.extend_from_slice(tree);
+            v
+        };
+        let legacy = SearchReplyCaps { new_tags: false, large_files: false };
+        let modern = SearchReplyCaps { new_tags: true, large_files: true };
+
+        // Absent 0x0E (0 tags, or only unknown tag).
+        assert_eq!(parse_searchreq3(&mk(&[], 0)), Some((tree, legacy)));
+        assert_eq!(parse_searchreq3(&mk(&[0x89, 0x0F, 0x01], 1)), Some((tree, legacy)));
+        // Bit 0 clear: 0x00 and 0x02 (another bit set).
+        assert_eq!(parse_searchreq3(&mk(&[0x89, 0x0E, 0x00], 1)), Some((tree, legacy)));
+        assert_eq!(parse_searchreq3(&mk(&[0x89, 0x0E, 0x02], 1)), Some((tree, legacy)));
+        // Bit 0 set: 0x01 and 0x03 (eMuleQt ORs meta bits alongside bit 0).
+        assert_eq!(parse_searchreq3(&mk(&[0x89, 0x0E, 0x01], 1)), Some((tree, modern)));
+        assert_eq!(parse_searchreq3(&mk(&[0x89, 0x0E, 0x03], 1)), Some((tree, modern)));
+        // Compact u16, compact u32, and classic full-width u32 forms.
+        assert_eq!(parse_searchreq3(&mk(&[0x88, 0x0E, 0x01, 0x00], 1)), Some((tree, modern)));
+        assert_eq!(parse_searchreq3(&mk(&[0x83, 0x0E, 0x01, 0x00, 0x00, 0x00], 1)), Some((tree, modern)));
+        assert_eq!(
+            parse_searchreq3(&mk(&[0x03, 0x01, 0x00, 0x0E, 0x01, 0x00, 0x00, 0x00], 1)),
+            Some((tree, modern))
+        );
+        // Unknown option tag alongside 0x0E.
+        assert_eq!(
+            parse_searchreq3(&mk(&[0x89, 0x0F, 0xAA, 0x89, 0x0E, 0x03], 2)),
+            Some((tree, modern))
+        );
+        // Reject count > 16.
+        assert_eq!(parse_searchreq3(&mk(&[], 17)), None);
+    }
+
+    #[test]
+    fn udp_search_respects_largefiles_and_tag_format_issue_78() {
+        use crate::proto::search::{BoolOp, CmpOp, SearchNode, SearchTag};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let state = ServerState::for_test();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        state.add_file_with_source(
+            [1u8; 16],
+            5u64 * 1024 * 1024 * 1024,
+            "Huge Sample.txt".into(),
+            ([1u8; 16], ip, 4662, true),
+        );
+        state.add_file_with_source(
+            [2u8; 16],
+            12_345,
+            "Huge Small.txt".into(),
+            ([1u8; 16], ip, 4662, true),
+        );
+        let q = SearchNode::Term("huge".into());
+        let legacy = SearchReplyCaps { new_tags: false, large_files: false };
+        let modern = SearchReplyCaps { new_tags: true, large_files: true };
+
+        // Legacy (0x98, 0x92, 0x90 with 0x0E bit 0 = 0): skips 5 GiB file and uses classic tags.
+        let hits_leg = udp_search_ranked(&state, q.clone(), legacy);
+        assert_eq!(hits_leg.iter().map(|r| r.hash).collect::<Vec<_>>(), vec![[2u8; 16]]);
+        let dgram_leg = udp_search_datagram(&state, &hits_leg[0], legacy.new_tags);
+        assert_eq!(&dgram_leg[28..32], &[0x02, 0x01, 0x00, 0x01]);
+
+        // Modern (0x90 with 0x0E bit 0 = 1): keeps both files and uses compact tags.
+        let mut hits_mod = udp_search_ranked(&state, q, modern);
+        hits_mod.sort_by_key(|r| r.hash);
+        assert_eq!(hits_mod.len(), 2);
+        let dgram_mod = udp_search_datagram(&state, &hits_mod[0], modern.new_tags);
+        assert_ne!(dgram_mod[28] & 0x80, 0, "compact newtag bit must be set");
+
+        // 64-bit upper bound (<= 8 GiB) still parses and matches small file under legacy policy.
+        let q64 = SearchNode::Bool(
+            BoolOp::And,
+            Box::new(SearchNode::Term("huge".into())),
+            Box::new(SearchNode::Numeric {
+                tag_name: SearchTag::Id(0x02),
+                op: CmpOp::Le,
+                value: 8u64 * 1024 * 1024 * 1024,
+            }),
+        );
+        let hits_64_leg = udp_search_ranked(&state, q64, legacy);
+        assert_eq!(hits_64_leg.iter().map(|r| r.hash).collect::<Vec<_>>(), vec![[2u8; 16]]);
+    }
+
+    #[tokio::test]
+    async fn servstat_0x97_echoes_requester_ipv4_and_omits_for_ipv6_issue_85() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        // Unit check for canonical IPv4 / IPv4-mapped IPv6 / pure IPv6.
+        assert_eq!(
+            servstat_requester_ipv4(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))),
+            Some([198, 51, 100, 20])
+        );
+        assert_eq!(
+            servstat_requester_ipv4(IpAddr::V6("::ffff:198.51.100.20".parse().unwrap())),
+            Some([198, 51, 100, 20])
+        );
+        assert_eq!(
+            servstat_requester_ipv4(IpAddr::V6("2001:db8::20".parse::<Ipv6Addr>().unwrap())),
+            None
+        );
+
+        // Wire check over IPv4 loopback: configured this_ip != requester IP (127.0.0.1).
+        let mut cfg = Config::minimal_test_config();
+        cfg.server.this_ip = "192.0.2.10".into();
+        cfg.network.tcp_port = 5600;
+        let cfg = Arc::new(cfg);
+        let state = Arc::new(ServerState::new(
+            Arc::new(crate::filter::ContentFilter::new()),
+            Arc::clone(&cfg),
+        ));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = sock.local_addr().unwrap();
+        let seckey = [0x42u8; 16];
+        let srv = UdpServer {
+            cfg: Arc::clone(&cfg),
+            state,
+            socket: sock,
+            seckey,
+        };
+        let handle = tokio::spawn(async move { srv.run().await });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stat_req = [PROTO_EDONKEY, OP_GLOB_SERVSTATREQ, 0x01, 0x00, 0xAA, 0x55];
+        client.send_to(&stat_req, srv_addr).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("extended 0x97 reply timeout")
+        .unwrap();
+        assert_eq!(n, 46); // 2-byte header + 44-byte payload
+        let pl = &buf[2..n];
+        assert_eq!(&pl[32..34], &5614u16.to_le_bytes());
+        assert_eq!(&pl[34..36], &5600u16.to_le_bytes());
+        assert_eq!(&pl[40..44], &[127, 0, 0, 1], "must echo requester IPv4, not this_ip");
+
+        // Crypt-ping reply over IPv4 loopback also echoes requester IPv4.
+        let random_part: u32 = 0x1122_3344;
+        let mut ping_pkt = Vec::from(random_part.to_le_bytes());
+        ping_pkt.extend_from_slice(&[0x55; 7]);
+        let client2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ping_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let ping_addr = ping_sock.local_addr().unwrap();
+        let mut ping_cfg = (*cfg).clone();
+        ping_cfg.network.tcp_port = ping_addr.port().wrapping_sub(12);
+        let ping_srv = UdpServer {
+            cfg: Arc::new(ping_cfg),
+            state: Arc::new(ServerState::for_test()),
+            socket: ping_sock,
+            seckey,
+        };
+        let ping_handle = tokio::spawn(async move { ping_srv.run().await });
+        client2.send_to(&ping_pkt, ping_addr).await.unwrap();
+        let (np, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client2.recv_from(&mut buf),
+        )
+        .await
+        .expect("crypt-ping 0x97 reply timeout")
+        .unwrap();
+        let inner = crate::proto::server_obfuscation::decode_with_obfbyte(&buf[..np], random_part, 0xa5)
+            .expect("decrypt crypt-ping reply");
+        assert_eq!(inner.len(), 46);
+        assert_eq!(&inner[42..46], &[127, 0, 0, 1], "crypt-ping must echo requester IPv4");
+
+        handle.abort();
+        ping_handle.abort();
+    }
+
+    #[test]
+    fn tcp_and_udp_filetype_ids_parity_issue_84() {
+        use crate::proto::search::{BoolOp, SearchNode, SearchTag};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let read_filetype = |mut buf: &[u8]| -> Option<u32> {
+            let count = u32::from_le_bytes(buf[..4].try_into().unwrap());
+            buf = &buf[4..];
+            crate::proto::tags::read_tag_list(&mut buf, count)
+                .into_iter()
+                .find(|t| t.name == TagName::Byte(FT_FILETYPE))
+                .and_then(|t| t.as_u32())
+        };
+
+        let state = ServerState::for_test();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        for (i, (name, expected)) in [
+            ("Sample.zip", Some(6)),
+            ("Sample.iso", Some(7)),
+            ("Sample.emulecollection", Some(8)),
+            ("Sample", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let h = [(i + 1) as u8; 16];
+            state.add_file_with_source(h, 1234, name.into(), (h, ip, 4662, true));
+            let rec = state.file_slab.get_by_hash(&h).unwrap();
+            let tcp_frame = crate::server::search::build_search_result_page(&state, &[rec.clone()], false);
+            let udp_dgram = udp_search_datagram(&state, &rec, true);
+            let tcp_ft = read_filetype(&tcp_frame.payload[26..tcp_frame.payload.len() - 1]);
+            let udp_ft = read_filetype(&udp_dgram[24..]);
+            assert_eq!(tcp_ft, expected, "TCP FT_FILETYPE mismatch for {name}");
+            assert_eq!(udp_ft, expected, "UDP FT_FILETYPE mismatch for {name}");
+        }
+
+        // Pro predicate finds both .zip (6) and .iso (7) on TCP and UDP.
+        let pro_q = SearchNode::Bool(
+            BoolOp::And,
+            Box::new(SearchNode::Term("sample".into())),
+            Box::new(SearchNode::Meta {
+                tag_name: SearchTag::Id(0x03),
+                value: "Pro".into(),
+            }),
+        );
+        let mut tcp_hashes: Vec<_> =
+            crate::server::search::handle_search(&state, crate::server::search::SearchRequest { tree: pro_q.clone() })
+                .into_iter()
+                .map(|r| r.hash)
+                .collect();
+        let mut udp_hashes: Vec<_> = udp_search_ranked(&state, pro_q, SearchReplyCaps::MODERN)
+            .into_iter()
+            .map(|r| r.hash)
+            .collect();
+        tcp_hashes.sort();
+        udp_hashes.sort();
+        assert_eq!(tcp_hashes, vec![[1u8; 16], [2u8; 16]]);
+        assert_eq!(udp_hashes, tcp_hashes);
     }
 }
 

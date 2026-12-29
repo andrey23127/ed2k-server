@@ -65,6 +65,31 @@ Earlier releases are described in their release commit messages.
     ranking and in hash lookups when disabled. Modern clients advertising
     `0x0109`+ receive identical wire output.
 
+### UDP search options, `0x97` trailer, `FT_FILETYPE` docs & `0xF7` telemetry (issues #78, #84, #85, #81)
+
+- **Honor `OP_GLOBSEARCHREQ3` (`0x90`) option `0x0E` bit 0 (issue #78):**
+  Replaced `strip_searchreq3_tags()`/`skip_one_tag()` with `parse_searchreq3()`
+  backed by `proto::tags::read_tag()`. Tests bit 0 (`0x01`,
+  `SRVCAP_UDP_NEWTAGS_LARGEFILES`) so clients that OR extra bits into `0x0E`
+  (such as eMuleQt) are handled properly. `0x98`, `0x92`, and `0x90` with bit 0
+  clear skip `> u32::MAX` files before top-10 ranking and in hash lookups and
+  encode results with classic tags (`write_tag_list_with_format`), while
+  keeping `NODE_NUMERIC64` expression parsing independent of reply format.
+- **Align extended/crypt-ping `0x97` trailer to requester IPv4 (issue #85):**
+  Payload bytes `40..44` now echo the requester's observed IPv4 address in
+  network byte order (matching Lugdunum 17.14/17.15, eNode-go, and eMuleQt)
+  and are omitted (40-byte payload) for pure IPv6 requesters. aMule stops
+  reading at byte 40 on both IPv4 and IPv6.
+- **Document stable `FT_FILETYPE` (`0x03`) search-result IDs (issue #84):**
+  Documented IDs `1–8` (`0` omitted) separately from `OFFERFILES` `1–5` in
+  `src/proto/search.rs` and `README.md`, with a TCP/UDP parity test covering
+  `.zip` (`6`), `.iso` (`7`), `.emulecollection` (`8`), extensionless
+  (omitted), and `Pro` search.
+- **`FT_FILERATING` (`0xF7`) offer telemetry (issue #81):** Added
+  zero-per-file-RAM counters (`file_rating` for valid `1..=5`,
+  `file_rating_invalid` otherwise) to `MediaOfferStats` and
+  `/api/media_stats` to measure live prevalence before considering storage.
+
 ## 0.9.92
 
 ### Cross-server NAT callback over IPv6 (issue #70)

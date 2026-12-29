@@ -1071,7 +1071,20 @@ monotonic proof counter with IPv4 (`natt_9f_proof_v6`). When IPv6 is enabled,
 the server also listens on IPv6 `TCP + 12` (crypt ping) and `TCP + 14`
 (`portUDPobf`): `ServerKey` for an IPv6 sender is derived from its `/64` prefix
 and returned in both `0xA5`-obfuscated `0x97` crypt-ping replies (`TCP + 12`)
-and extended `0x96` (`0x55AA`) replies (`TCP + 4` / `TCP + 14`). An accepted
+and extended `0x96` (`0x55AA`) replies (`TCP + 4` / `TCP + 14`). For extended
+and crypt-ping `0x97` replies, payload bytes `40..44` carry the requester's
+observed IPv4 address (network byte order, matching Lugdunum 17.14/17.15,
+eNode-go, and eMuleQt) and are omitted (40-byte payload) for IPv6 peers (issue #85).
+
+**Numeric `FT_FILETYPE` (`0x03`) in search results (issue #84).** Server→client
+TCP and UDP search replies emit `FT_FILETYPE` as a stable integer ID
+(`1` Audio, `2` Video, `3` Image, `4` Program, `5` Document, `6` Archive,
+`7` CD image, `8` eMule collection; `0` / unknown omitted), separate from the
+client→server `OFFERFILES` mapping (`1–5`, with archives and disc images folded
+to `4` by stock eMule/aMule). Search predicates stay string-based (`Pro` matches
+the union of programs, archives, and CD images; explicit `Arc`, `Iso`, and
+`EmuleCollection` match narrowly). Clients should retain filename-extension
+fallback for absent or unfamiliar IDs. An accepted
 IPv6 proof updates a separate IPv6 UDP slot (`natt_udp6`) and never moves
 `natt_udp_ip` or `natt_udp_ports`. When **both** sides of a `0x60` have
 a fresh IPv6 slot, `0x61` grows to 54 bytes by appending

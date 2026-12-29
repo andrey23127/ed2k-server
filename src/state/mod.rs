@@ -1083,6 +1083,10 @@ pub struct MediaOfferStats {
     pub codec: std::sync::atomic::AtomicU64,
     /// Artist, album or title (0xD0-0xD2), which Lugdunum does not store.
     pub artist_album_title: std::sync::atomic::AtomicU64,
+    /// Valid `FT_FILERATING` (0xF7, integer 1..=5) offers (issue #81 telemetry).
+    pub file_rating: std::sync::atomic::AtomicU64,
+    /// Out-of-range or non-integer `FT_FILERATING` (0xF7) offers.
+    pub file_rating_invalid: std::sync::atomic::AtomicU64,
     /// Bytes of codec strings, to size a codec table.
     pub codec_bytes: std::sync::atomic::AtomicU64,
     /// Distinct codec strings, lowercased and cut to 19 bytes as Lugdunum
@@ -1110,6 +1114,12 @@ impl MediaOfferStats {
         }
         if m.artist_album_title {
             self.artist_album_title.fetch_add(1, Relaxed);
+        }
+        if m.file_rating_valid {
+            self.file_rating.fetch_add(1, Relaxed);
+        }
+        if m.file_rating_other {
+            self.file_rating_invalid.fetch_add(1, Relaxed);
         }
         if let Some(c) = &m.codec {
             self.codec.fetch_add(1, Relaxed);
