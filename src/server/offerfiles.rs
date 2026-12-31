@@ -38,9 +38,8 @@ pub struct MediaTags {
     /// Normalised as stored (`CodecTable::normalise`).
     pub codec: Option<String>,
     pub artist_album_title: bool,
-    /// `FT_FILERATING` (0xF7) carried a valid rating integer in 1..=5
-    /// (telemetry only for issue #81 — not stored per file).
-    pub file_rating_valid: bool,
+    /// `FT_FILERATING` (0xF7) integer rating in `1..=5` (issue #81).
+    pub file_rating: Option<u8>,
     /// `FT_FILERATING` (0xF7) was present with an invalid/non-integer value.
     pub file_rating_other: bool,
 }
@@ -135,8 +134,8 @@ pub fn parse_offerfiles(payload: &[u8]) -> Result<Vec<OfferedFile>> {
                         }
                     }
                     FT_FILERATING => {
-                        if tag.as_u32().is_some_and(|v| (1..=5).contains(&v)) {
-                            media.file_rating_valid = true;
+                        if let Some(v) = tag.as_u32().filter(|v| (1..=5).contains(v)) {
+                            media.file_rating = Some(v as u8);
                         } else {
                             media.file_rating_other = true;
                         }
@@ -393,10 +392,15 @@ pub fn handle_offerfiles(
         // Index the file with this client as a source.
         let source = (client.user_hash, client.ip, client.port, has_complete);
         let stored_name = crate::proto::tags::cap_string(&file.filename, max_string).to_string();
-        state.add_file_with_source(file.hash, file.size, stored_name, source);
-        accepted += 1;
-        if file.media.any() {
-            state.file_slab.merge_media(&file.hash, file.media.to_media(&state.file_slab.codecs));
+        let merged = state.add_file_with_source(file.hash, file.size, stored_name, source);
+        if merged {
+            accepted += 1;
+            if file.media.any() {
+                state.file_slab.merge_media(&file.hash, file.media.to_media(&state.file_slab.codecs));
+            }
+            state
+                .file_slab
+                .set_user_rating(&file.hash, client.user_hash, file.media.file_rating);
         }
 
         if tracing::enabled!(tracing::Level::DEBUG) {

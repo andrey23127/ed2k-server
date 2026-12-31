@@ -244,6 +244,32 @@ impl<T> std::ops::IndexMut<usize> for ChunkedVec<T> {
     }
 }
 
+/// Per-slot rating votes `(user_hash, rating 1..=5)` stored sparsely per
+/// shard (issue #81). Most files carry no rating (~0.18% of live offers), so
+/// keeping votes out of `FileRecord`/`Source` avoids per-file RAM overhead.
+type RatingVec = SmallVec<[([u8; 16], u8); 1]>;
+type RatingSlotMap = std::collections::HashMap<
+    u32,
+    RatingVec,
+    std::hash::BuildHasherDefault<crate::state::media::SlotHasher>,
+>;
+
+/// Pack aggregated `FT_FILERATING` (0xF7) votes as Lugdunum `StoreFile` does
+/// (issue #81): low byte = mean score on a 0..=255 scale `(sum * 51) / n`,
+/// next byte = percentage of live sources that voted `(100 * n) / sources`.
+pub fn packed_rating(sum: u64, votes: u32, sources: u32) -> Option<u32> {
+    if votes == 0 || sources == 0 || votes > sources {
+        return None;
+    }
+    let n = u64::from(votes);
+    if !(n..=5 * n).contains(&sum) {
+        return None;
+    }
+    let score = (sum * 51) / n;
+    let percent = (100 * n) / u64::from(sources);
+    Some(((percent << 8) | score) as u32)
+}
+
 struct SlabShard {
     records: ChunkedVec<FileRecord>,
     /// Intrusive chain link: same length as `records`. `next[i]` = next record
@@ -261,6 +287,9 @@ struct SlabShard {
     /// Length, bitrate and codec of the slots whose file carried them (see
     /// `state::media`). Removed with the record at tombstone.
     media: crate::state::media::SlotMap,
+    /// Sparse per-slot `FT_FILERATING` (0xF7) votes (issue #81). Removed on
+    /// source departure and at tombstone.
+    ratings: RatingSlotMap,
 }
 
 /// Initial bucket count per shard (power of two). Shards start empty and grow by
@@ -276,6 +305,7 @@ impl SlabShard {
             bucket_mask: (SLAB_SHARD_INIT_BUCKETS - 1) as u32,
             free: std::collections::VecDeque::new(),
             media: Default::default(),
+            ratings: Default::default(),
         }
     }
 
@@ -411,6 +441,7 @@ impl SlabShard {
                 let i = idx as usize;
                 self.records[i] = rec; // overwrite the dead record in place
                 self.media.remove(&idx); // gone at tombstone; be explicit
+                self.ratings.remove(&idx); // gone at tombstone; be explicit
                 self.next[i] = NIL; // already unlinked at tombstone; be explicit
                 self.link(idx); // link into the NEW hash's bucket
                 return idx;
@@ -652,6 +683,7 @@ impl FileSlab {
         // alive flag / chain absence until the slot is reused.
         sh.unlink(idx as u32, &hash);
         sh.media.remove(&(idx as u32));
+        sh.ratings.remove(&(idx as u32));
         let name = {
             let r = &mut sh.records[idx];
             r.sources = SourceVec::new();
@@ -950,7 +982,17 @@ impl FileSlab {
             if r.sources.len() <= 1 && r.sources.spilled() {
                 r.sources.shrink_to_fit();
             }
-            return (r.sources.is_empty(), removed_hash);
+            let sourceless = r.sources.is_empty();
+            let slot = id_index(id) as u32;
+            if let Some(votes) = sh.ratings.get_mut(&slot) {
+                votes.retain(|(u, _)| u != user_hash);
+                if votes.is_empty() {
+                    sh.ratings.remove(&slot);
+                } else if votes.len() <= 1 && votes.spilled() {
+                    votes.shrink_to_fit();
+                }
+            }
+            return (sourceless, removed_hash);
         }
         (false, None)
     }
@@ -1061,6 +1103,65 @@ impl FileSlab {
         }
     }
 
+    /// Record, update, or clear `user_hash`'s `FT_FILERATING` (0xF7) vote for
+    /// `hash` (issue #81).
+    ///
+    /// Fast path for unrated offers (the common case, ~99.8%): checks under a
+    /// read lock and returns without taking a write lock when the file has no
+    /// existing ratings. Only live sources of the file may hold a vote.
+    pub fn set_user_rating(&self, hash: &FileHash, user_hash: [u8; 16], rating: Option<u8>) {
+        let vote = rating.filter(|v| (1..=5).contains(v));
+        let shard_no = shard_of_hash(hash);
+        if vote.is_none() {
+            let sh = self.shards[shard_no as usize].read().unwrap();
+            let Some(idx) = sh.find(hash) else { return };
+            if !sh.ratings.contains_key(&idx) {
+                return;
+            }
+        }
+        let mut sh = self.shards[shard_no as usize].write().unwrap();
+        let Some(idx) = sh.find(hash) else { return };
+        let Some(r) = sh.records.get(idx as usize) else { return };
+        if !r.alive() || !r.sources.iter().any(|s| s.user_hash == user_hash) {
+            return;
+        }
+        match vote {
+            Some(v) => {
+                let votes = sh.ratings.entry(idx).or_default();
+                if let Some(existing) = votes.iter_mut().find(|(u, _)| *u == user_hash) {
+                    existing.1 = v;
+                } else {
+                    votes.push((user_hash, v));
+                }
+            }
+            None => {
+                if let Some(votes) = sh.ratings.get_mut(&idx) {
+                    votes.retain(|(u, _)| *u != user_hash);
+                    if votes.is_empty() {
+                        sh.ratings.remove(&idx);
+                    } else if votes.len() <= 1 && votes.spilled() {
+                        votes.shrink_to_fit();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Packed `FT_FILERATING` (0xF7) value for `hash` computed from a single
+    /// shard read-lock snapshot of both votes and live source count.
+    pub fn rating_of_hash(&self, hash: &FileHash) -> Option<u32> {
+        let shard_no = shard_of_hash(hash);
+        let sh = self.shards[shard_no as usize].read().unwrap();
+        let idx = sh.find(hash)?;
+        let votes = sh.ratings.get(&idx)?;
+        let r = sh.records.get(idx as usize)?;
+        if !r.alive() {
+            return None;
+        }
+        let sum: u64 = votes.iter().map(|(_, v)| u64::from(*v)).sum();
+        packed_rating(sum, votes.len() as u32, r.sources.len() as u32)
+    }
+
     /// (files with media fields, bytes the side tables hold).
     pub fn media_report(&self) -> (u64, u64) {
         let (mut n, mut bytes) = (0u64, 0u64);
@@ -1068,6 +1169,24 @@ impl FileSlab {
             let sh = s.read().unwrap();
             n += sh.media.len() as u64;
             bytes += crate::state::media::slot_map_bytes(&sh.media);
+        }
+        (n, bytes)
+    }
+
+    /// (files with rating votes, bytes the sparse rating side tables hold).
+    pub fn rating_report(&self) -> (u64, u64) {
+        let (mut n, mut bytes) = (0u64, 0u64);
+        let entry_sz = std::mem::size_of::<(u32, RatingVec)>() as u64 + 1;
+        let elem_sz = std::mem::size_of::<([u8; 16], u8)>() as u64;
+        for s in &self.shards {
+            let sh = s.read().unwrap();
+            n += sh.ratings.len() as u64;
+            bytes += sh.ratings.capacity() as u64 * entry_sz;
+            for v in sh.ratings.values() {
+                if v.spilled() {
+                    bytes += v.capacity() as u64 * elem_sz;
+                }
+            }
         }
         (n, bytes)
     }
@@ -1653,5 +1772,73 @@ mod tests {
         // Removing the last source reports sourceless and keeps 0 spilled bytes.
         assert!(slab.remove_user_source(id, &u1));
         assert_eq!(slab.size_report().3, 0);
+    }
+
+    #[test]
+    fn packed_rating_matches_lugdunum_vectors_issue_81() {
+        assert_eq!(packed_rating(0, 0, 3), None);
+        assert_eq!(packed_rating(9, 2, 3), Some(0x42E5));
+        assert_eq!(packed_rating(10, 2, 2), Some(0x64FF));
+        assert_eq!(packed_rating(1, 1, 4), Some(0x1933));
+        assert_eq!(packed_rating(5, 3, 2), None); // votes > sources
+        assert_eq!(packed_rating(12, 2, 2), None); // avg > 5
+        assert_eq!(packed_rating(0, 1, 2), None); // avg < 1
+    }
+
+    #[test]
+    fn rating_lifecycle_and_cleanup_issue_81() {
+        let mut slab = FileSlab::new();
+        slab.set_quarantine_secs(0);
+        let h = [0x81u8; 16];
+        let u1 = [1u8; 16];
+        let u2 = [2u8; 16];
+        let u3 = [3u8; 16];
+        let s1 = Source::new(u1, "198.51.100.1".parse().unwrap(), 4662, true);
+        let s2 = Source::new(u2, "198.51.100.2".parse().unwrap(), 4662, true);
+        let s3 = Source::new(u3, "198.51.100.3".parse().unwrap(), 4662, true);
+
+        let (id, _) = slab.get_or_insert(h, 1000, "rated.bin", s1);
+        assert!(slab.add_or_refresh_source(&h, s2));
+        assert!(slab.add_or_refresh_source(&h, s3));
+        assert_eq!(slab.rating_of_hash(&h), None);
+        assert_eq!(slab.rating_report().0, 0);
+
+        // Two votes (4 and 5) across 3 live sources -> 0x42E5.
+        slab.set_user_rating(&h, u1, Some(4));
+        slab.set_user_rating(&h, u2, Some(5));
+        assert_eq!(slab.rating_of_hash(&h), Some(0x42E5));
+        assert_eq!(slab.rating_report().0, 1);
+
+        // Repeat identical vote is idempotent.
+        slab.set_user_rating(&h, u1, Some(4));
+        assert_eq!(slab.rating_of_hash(&h), Some(0x42E5));
+
+        // Non-source cannot vote.
+        slab.set_user_rating(&h, [9u8; 16], Some(1));
+        assert_eq!(slab.rating_of_hash(&h), Some(0x42E5));
+
+        // Invalid ratings are ignored when clearing wasn't intended? Here None clears caller's vote.
+        slab.set_user_rating(&h, u1, Some(1));
+        assert_eq!(slab.rating_of_hash(&h), Some(0x4299)); // (1+5)*51/2 = 153 (0x99), 66% (0x42)
+
+        // Omitted vote on republish removes u1's vote -> only u2=5 across 3 sources.
+        slab.set_user_rating(&h, u1, None);
+        assert_eq!(slab.rating_of_hash(&h), Some(0x21FF)); // 255 (0xFF), 33% (0x21)
+
+        // Removing u2 removes the last vote and drops the map entry.
+        assert!(!slab.remove_user_source(id, &u2));
+        assert_eq!(slab.rating_of_hash(&h), None);
+        assert_eq!(slab.rating_report().0, 0);
+
+        // Tombstone + slot reuse clears any remaining rating.
+        slab.set_user_rating(&h, u1, Some(5));
+        assert_eq!(slab.rating_report().0, 1);
+        assert!(slab.tombstone(id));
+        assert_eq!(slab.rating_report().0, 0);
+        let mut h2 = [0x81u8; 16];
+        h2[8] = 0x99; // same low 8 bytes -> same shard, different hash -> reuses slot
+        let (id2, _) = slab.get_or_insert(h2, 1000, "fresh.bin", s1);
+        assert_eq!(id2, id, "quarantine=0 reuses slot");
+        assert_eq!(slab.rating_of_hash(&h2), None);
     }
 }

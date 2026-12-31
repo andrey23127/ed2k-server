@@ -1115,7 +1115,7 @@ impl MediaOfferStats {
         if m.artist_album_title {
             self.artist_album_title.fetch_add(1, Relaxed);
         }
-        if m.file_rating_valid {
+        if m.file_rating.is_some() {
             self.file_rating.fetch_add(1, Relaxed);
         }
         if m.file_rating_other {
@@ -2165,7 +2165,7 @@ impl ServerState {
         size: u64,
         name: String,
         source: (UserHash, IpAddr, u16, bool),
-    ) {
+    ) -> bool {
         let publisher_hash = source.0;
 
         let src = Source::new(source.0, source.1, source.2, source.3);
@@ -2209,11 +2209,11 @@ impl ServerState {
                         Some(&publisher_hash),
                         Some(source.3),
                     );
-                    return;
+                    return false;
                 }
                 // Evicted between the two calls: rare, and the next publish
                 // creates it again.
-                SizedMerge::Unknown => return,
+                SizedMerge::Unknown => return false,
             }
         } else {
             self.keyword_index.add_file(file_id, &name);
@@ -2224,6 +2224,7 @@ impl ServerState {
             .entry(publisher_hash)
             .or_default()
             .insert(file_id);
+        true
     }
 
     /// Record that `hash` has now been published under two different names.
@@ -2661,7 +2662,9 @@ impl ServerState {
 
         // ── totals ────────────────────────────────────────────────────────────
         let (_media_files, slab_media) = self.file_slab.media_report();
-        let slab_total = slab_records + slab_next + slab_buckets + slab_spilled_src + slab_media;
+        let (_rated_files, slab_ratings) = self.file_slab.rating_report();
+        let slab_total =
+            slab_records + slab_next + slab_buckets + slab_spilled_src + slab_media + slab_ratings;
         let kw_total = kw_data + kw_headers + kw_slots;
         let names_total = name_bytes + name_arc_ctrl + name_map_slots;
         let uf_total = uf_sets_bytes + uf_map_slots;
@@ -2698,6 +2701,7 @@ impl ServerState {
             ("slab_next+buckets_cap".into(), slab_next + slab_buckets),
             ("slab_sources_spilled".into(), slab_spilled_src),
             ("slab_media_cap".into(), slab_media),
+            ("slab_ratings_cap".into(), slab_ratings),
             ("slab_TOTAL".into(), slab_total),
             // keyword index
             ("keyword_posting_data_cap".into(), kw_data),

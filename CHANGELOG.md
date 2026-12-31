@@ -85,10 +85,17 @@ Earlier releases are described in their release commit messages.
   `src/proto/search.rs` and `README.md`, with a TCP/UDP parity test covering
   `.zip` (`6`), `.iso` (`7`), `.emulecollection` (`8`), extensionless
   (omitted), and `Pro` search.
-- **`FT_FILERATING` (`0xF7`) offer telemetry (issue #81):** Added
-  zero-per-file-RAM counters (`file_rating` for valid `1..=5`,
-  `file_rating_invalid` otherwise) to `MediaOfferStats` and
-  `/api/media_stats` to measure live prevalence before considering storage.
+- **`FT_FILERATING` (`0xF7`) aggregation in sparse side tables (issue #81):**
+  Live `/api/media_stats` telemetry measured `43,211` valid `0xF7` offers out
+  of `24,577,809` (`0.18%`, `99.92%` valid, `33` invalid). Added a sparse
+  per-shard `ratings` table in `FileSlab` (zero RAM for unrated files, fast
+  read-lock path on unrated offers), Lugdunum `(percent << 8) | score`
+  packing via `packed_rating()`, idempotent updates/replacement/clearing on
+  reoffer, cleanup on source removal/tombstone/slot reuse, emission on both
+  TCP and UDP search results (inside `push_media_tags()`, so #72 page budgets
+  and classic/compact tag encoding work automatically), `slab_ratings_cap` in
+  `memsize_report()`, and `stored_rated_files`/`stored_rating_bytes` in
+  `/api/media_stats`.
 
 ## 0.9.92
 

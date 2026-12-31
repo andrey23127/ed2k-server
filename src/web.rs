@@ -1837,6 +1837,7 @@ async fn api_media_stats(State(s): State<WebState>) -> Json<serde_json::Value> {
     let distinct = codecs.len();
     codecs.truncate(40);
     let (stored, stored_bytes) = s.server.file_slab.media_report();
+    let (stored_rated, stored_rating_bytes) = s.server.file_slab.rating_report();
     Json(serde_json::json!({
         "files": m.files.load(Relaxed),
         "with_any": m.with_any.load(Relaxed),
@@ -1853,6 +1854,8 @@ async fn api_media_stats(State(s): State<WebState>) -> Json<serde_json::Value> {
         // What is held now, in the index (not counted per offer).
         "stored_files": stored,
         "stored_bytes": stored_bytes,
+        "stored_rated_files": stored_rated,
+        "stored_rating_bytes": stored_rating_bytes,
         "codec_table": s.server.file_slab.codecs.len(),
     }))
 }

@@ -4470,5 +4470,112 @@ mod registration_tests {
         assert_eq!(tcp_hashes, vec![[1u8; 16], [2u8; 16]]);
         assert_eq!(udp_hashes, tcp_hashes);
     }
+
+    #[test]
+    fn offer_to_search_file_rating_0xf7_tcp_and_udp_issue_81() {
+        use crate::server::offerfiles::{handle_offerfiles, parse_offerfiles};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let build_offer = |hash: [u8; 16], size: u64, rating: Option<u8>| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&hash);
+            p.extend_from_slice(&SELF_COMPLETE_ID.to_le_bytes());
+            p.extend_from_slice(&SELF_COMPLETE_PORT.to_le_bytes());
+            let tag_count: u32 = if rating.is_some() { 3 } else { 2 };
+            p.extend_from_slice(&tag_count.to_le_bytes());
+            p.extend_from_slice(&[0x95, FT_FILENAME]);
+            p.extend_from_slice(b"r.bin");
+            p.extend_from_slice(&[0x83, FT_FILESIZE]);
+            p.extend_from_slice(&(size as u32).to_le_bytes());
+            if let Some(r) = rating {
+                p.extend_from_slice(&[0x89, FT_FILERATING, r]);
+            }
+            p
+        };
+        let read_rating = |mut buf: &[u8]| -> Option<u32> {
+            let count = u32::from_le_bytes(buf[..4].try_into().unwrap());
+            buf = &buf[4..];
+            crate::proto::tags::read_tag_list(&mut buf, count)
+                .into_iter()
+                .find(|t| t.name == TagName::Byte(FT_FILERATING))
+                .and_then(|t| t.as_u32())
+        };
+        let read_both = |state: &ServerState, hash: [u8; 16]| -> (Option<u32>, Option<u32>) {
+            let rec = state.file_slab.get_by_hash(&hash).unwrap();
+            let tcp = crate::server::search::build_search_result_page(state, &[rec.clone()], false);
+            let udp = udp_search_datagram(state, &rec, true);
+            (
+                read_rating(&tcp.payload[26..tcp.payload.len() - 1]),
+                read_rating(&udp[24..]),
+            )
+        };
+
+        let state = ServerState::for_test();
+        let fh = [0xF7u8; 16];
+        let mk_pub = |id: u8| {
+            let uh = [id; 16];
+            state.register_synthetic_client(
+                uh,
+                u32::from_le_bytes([198, 51, 100, id]),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, id)),
+                "p".into(),
+                "??".into(),
+                "test".into(),
+                0,
+            );
+            state.clients.get(&uh).unwrap().clone()
+        };
+        let mut p1 = mk_pub(1);
+        let mut p2 = mk_pub(2);
+        let mut p3 = mk_pub(3);
+        let mut p4 = mk_pub(4);
+        let mut p5 = mk_pub(5);
+
+        // 3 sources: votes 4 and 5 + one unrated -> 0x42E5 on both TCP and UDP.
+        assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, Some(4))).unwrap()), (1, 0));
+        assert_eq!(handle_offerfiles(&state, &mut p2, parse_offerfiles(&build_offer(fh, 1000, Some(5))).unwrap()), (1, 0));
+        assert_eq!(handle_offerfiles(&state, &mut p3, parse_offerfiles(&build_offer(fh, 1000, None)).unwrap()), (1, 0));
+        assert_eq!(read_both(&state, fh), (Some(0x42E5), Some(0x42E5)));
+
+        // Repeat identical offer is idempotent.
+        assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, Some(4))).unwrap()), (1, 0));
+        assert_eq!(read_both(&state, fh), (Some(0x42E5), Some(0x42E5)));
+
+        // Invalid votes (0 and 6) add no rating; size-mismatch offer is rejected.
+        assert_eq!(handle_offerfiles(&state, &mut p4, parse_offerfiles(&build_offer(fh, 1000, Some(0))).unwrap()), (1, 0));
+        assert_eq!(handle_offerfiles(&state, &mut p4, parse_offerfiles(&build_offer(fh, 1000, Some(6))).unwrap()), (1, 0));
+        assert_eq!(handle_offerfiles(&state, &mut p5, parse_offerfiles(&build_offer(fh, 9999, Some(5))).unwrap()), (0, 0));
+        assert_eq!(state.file_slab.rating_of_hash(&fh), Some(0x32E5)); // 2 votes / 4 live sources = 50%
+
+        // Changed vote replaces old contribution: p1 4 -> 1 across 4 sources.
+        assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, Some(1))).unwrap()), (1, 0));
+        assert_eq!(read_both(&state, fh), (Some(0x3299), Some(0x3299)));
+
+        // Republish without 0xF7 removes p1's vote; removing p2 clears the last vote.
+        assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, None)).unwrap()), (1, 0));
+        assert_eq!(read_both(&state, fh), (Some(0x19FF), Some(0x19FF)));
+        state.remove_sources_of(&p2.user_hash);
+        assert_eq!(read_both(&state, fh), (None, None));
+        assert_eq!(state.file_slab.rating_report().0, 0);
+
+        // Classic (non-NEWTAGS) TCP encoding also carries FT_FILERATING as UINT32.
+        assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, Some(5))).unwrap()), (1, 0));
+        let rec = state.file_slab.get_by_hash(&fh).unwrap();
+        let mut pending = vec![rec.clone()];
+        let legacy_frame = crate::server::search::take_search_result_page_with_caps(
+            &state,
+            &mut pending,
+            SearchReplyCaps { new_tags: false, large_files: false },
+        );
+        let mut slice = &legacy_frame.payload[26..legacy_frame.payload.len() - 1];
+        let tc = u32::from_le_bytes(slice[..4].try_into().unwrap());
+        slice = &slice[4..];
+        let ft_tag = crate::proto::tags::read_tag_list(&mut slice, tc)
+            .into_iter()
+            .find(|t| t.name == TagName::Byte(FT_FILERATING))
+            .expect("classic TCP result must carry FT_FILERATING");
+        assert!(matches!(ft_tag.value, TagValue::U32(0x21FF))); // 1/3 = 33%, 5*51 = 255
+    }
 }
 

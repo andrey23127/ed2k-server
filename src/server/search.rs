@@ -1122,19 +1122,24 @@ pub(crate) fn prepared_tree(state: &ServerState, tree: &SearchNode) -> SearchNod
     resolve_codecs(&prepare(tree), &|v| state.file_slab.codecs.lookup(v))
 }
 
-/// FT_MEDIA_LENGTH (0xD3), FT_MEDIA_BITRATE (0xD4) and FT_MEDIA_CODEC (0xD5)
-/// for a result, when the file was offered with them, as Lugdunum sends them.
-/// Both result paths call this, so TCP and UDP answers carry the same tags.
+/// FT_MEDIA_LENGTH (0xD3), FT_MEDIA_BITRATE (0xD4), FT_MEDIA_CODEC (0xD5), and
+/// aggregated FT_FILERATING (0xF7, issue #81) for a result, when present.
+/// Both TCP and UDP result paths call this, so both channels carry the same
+/// tags and the #72 uncompressed TCP page budget accounts for them automatically.
 pub(crate) fn push_media_tags(state: &ServerState, hash: &[u8; 16], tags: &mut Vec<Tag>) {
-    let Some(m) = state.file_slab.media_of_hash(hash) else { return };
-    if m.bitrate() != 0 {
-        tags.push(Tag::byte(0xD4, TagValue::uint(m.bitrate())));
+    if let Some(m) = state.file_slab.media_of_hash(hash) {
+        if m.bitrate() != 0 {
+            tags.push(Tag::byte(0xD4, TagValue::uint(m.bitrate())));
+        }
+        if let Some(c) = state.file_slab.codecs.name(m.codec()) {
+            tags.push(Tag::byte(0xD5, TagValue::String(c.to_string())));
+        }
+        if m.length() != 0 {
+            tags.push(Tag::byte(0xD3, TagValue::uint(m.length())));
+        }
     }
-    if let Some(c) = state.file_slab.codecs.name(m.codec()) {
-        tags.push(Tag::byte(0xD5, TagValue::String(c.to_string())));
-    }
-    if m.length() != 0 {
-        tags.push(Tag::byte(0xD3, TagValue::uint(m.length())));
+    if let Some(rating) = state.file_slab.rating_of_hash(hash) {
+        tags.push(Tag::byte(FT_FILERATING, TagValue::uint(rating)));
     }
 }
 
