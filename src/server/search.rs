@@ -1327,4 +1327,51 @@ mod media_search_tests {
             assert_eq!(got, vec![[1; 16], [2; 16]]);
         }
     }
+
+    #[test]
+    fn tcp_search_handles_stop_words_and_short_terms_issue_88() {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        for drop_unknown in [true, false] {
+            let state = st();
+            let mut cfg = (**state.live_cfg.load()).clone();
+            cfg.limits.search_drop_unknown_words = drop_unknown;
+            state.live_cfg.store(std::sync::Arc::new(cfg));
+
+            for (i, name) in [
+                "Sample.2.mkv",
+                "Sample.3.mkv",
+                "Sample.Delta.mkv",
+                "Map of the Valley.mkv",
+                "Map of a Valley.mkv",
+                "Vitamin C guide.pdf",
+                "Vitamin D guide.pdf",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let h = [(i + 1) as u8; 16];
+                state.add_file_with_source(h, 1000, name.into(), (h, ip, 4662, true));
+            }
+            let run = |q: SearchNode| -> Vec<String> {
+                let mut v: Vec<String> = handle_search(&state, SearchRequest { tree: q })
+                    .into_iter()
+                    .map(|r| r.name().to_string())
+                    .collect();
+                v.sort();
+                v
+            };
+            let t = |s: &str| SearchNode::Term(s.into());
+            let and = |a, b| SearchNode::Bool(BoolOp::And, Box::new(a), Box::new(b));
+            let or = |a, b| SearchNode::Bool(BoolOp::Or, Box::new(a), Box::new(b));
+
+            assert_eq!(run(t("sample")), vec!["Sample.2.mkv", "Sample.3.mkv", "Sample.Delta.mkv"]);
+            assert_eq!(run(t("sample 2")), vec!["Sample.2.mkv"]);
+            assert_eq!(run(t(r#"sample "2""#)), vec!["Sample.2.mkv"]);
+            assert_eq!(run(and(t("sample"), or(t("delta"), t("2")))), vec!["Sample.2.mkv", "Sample.Delta.mkv"]);
+            assert_eq!(run(t("map of the valley")), vec!["Map of the Valley.mkv"]);
+            assert_eq!(run(t("vitamin c")), vec!["Vitamin C guide.pdf"]);
+            assert!(run(t("2")).is_empty());
+            assert!(run(t("the")).is_empty());
+        }
+    }
 }

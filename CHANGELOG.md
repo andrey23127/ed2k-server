@@ -2,6 +2,25 @@
 
 Earlier releases are described in their release commit messages.
 
+## 0.9.94
+
+### Search regression & rating update hotfixes (issues #88, #89)
+
+- **Stop words and single characters no longer empty mixed searches (issue #88):**
+  Fixed a v0.9.93 regression in `proto::search::candidate_constraints()` where
+  calling `tokenize_search_term()` per word/phrase triggered its fallback on
+  stop words (`the`, `of`, `and`, `for`, `with`) and single-character tokens
+  (`2`, `c`) that are not indexed by `keyword_index`. Switched both
+  `TermPart::Word` and `TermPart::Phrase` to `keyword_index::tokenize()`,
+  leaving unindexed words out of candidate constraints (and returning `None`
+  for unindexed `OR` branches such as `sample AND (delta OR 2)`) while keeping
+  full predicate evaluation and bounded standalone short queries (`2`, `the`).
+- **Ignore invalid `FT_FILERATING` (`0xF7`) on repeat offers (issue #89):**
+  In `offerfiles::handle_offerfiles()`, skip `set_user_rating()` when an offer
+  carries an invalid/out-of-range `0xF7` tag (`file_rating_other == true`) so
+  values like `0` or `6` preserve the publisher's previous valid vote instead
+  of clearing it like an omitted tag.
+
 ## 0.9.93
 
 ### Search correctness & file-type classification (issues #75, #82, #83)

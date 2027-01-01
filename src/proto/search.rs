@@ -624,11 +624,12 @@ pub fn candidate_groups(node: &SearchNode) -> Vec<Vec<String>> {
 ///
 /// Returns `None` when the subtree has no exact-token superset that covers
 /// every file `evaluate` can accept (wildcard/prefix words like `bra*`,
-/// word-prefix anchors like `^bra`, metadata-only filters, or an `OR` where
-/// either branch is unconstrained). `AND` intersects available constraints;
-/// `OR` requires a usable constraint from *both* branches, otherwise leaving
-/// the `OR` unconstrained so an enclosing `AND` can still seed candidates
-/// (issue #75).
+/// word-prefix anchors like `^bra`, stop words / single-character tokens not
+/// indexed by `keyword_index` (issue #88), metadata-only filters, or an `OR`
+/// where either branch is unconstrained). `AND` intersects available
+/// constraints; `OR` requires a usable constraint from *both* branches,
+/// otherwise leaving the `OR` unconstrained so an enclosing `AND` can still
+/// seed candidates (issue #75).
 fn candidate_constraints(node: &SearchNode) -> Option<Vec<Vec<String>>> {
     match node {
         SearchNode::Term(s) => {
@@ -640,14 +641,15 @@ fn candidate_constraints(node: &SearchNode) -> Option<Vec<Vec<String>>> {
                         if starred || anchored || core.is_empty() {
                             continue;
                         }
-                        crate::state::keyword_index::tokenize_search_term(core)
+                        // Use `tokenize` (no fallback): stop words and single
+                        // characters are skipped at index time and would empty
+                        // mixed terms / OR branches (issue #88).
+                        crate::state::keyword_index::tokenize(core)
                     }
-                    TermPart::Phrase(p) => crate::state::keyword_index::tokenize_search_term(p),
+                    TermPart::Phrase(p) => crate::state::keyword_index::tokenize(p),
                 };
                 for t in toks {
-                    if t != "*" && t != "**" {
-                        groups.push(vec![t]);
-                    }
+                    groups.push(vec![t]);
                 }
             }
             if groups.is_empty() {
@@ -2108,6 +2110,29 @@ mod markers_are_per_word {
         // (preserving the bounded work policy for unindexed searches).
         assert!(candidate_groups(&or(t("delta"), t("bra*"))).is_empty());
         assert!(candidate_groups(&or(t("delta"), t("^bra"))).is_empty());
+    }
+
+    #[test]
+    fn stop_words_and_single_chars_do_not_constrain_candidates_issue_88() {
+        let and = |a, b| SearchNode::Bool(BoolOp::And, Box::new(a), Box::new(b));
+        let or = |a, b| SearchNode::Bool(BoolOp::Or, Box::new(a), Box::new(b));
+        assert_eq!(candidate_groups(&t("sample 2")), vec![vec!["sample".to_string()]]);
+        assert_eq!(
+            candidate_groups(&t("map of the valley")),
+            vec![
+                vec!["map".to_string()],
+                vec!["of".to_string()],
+                vec!["valley".to_string()],
+            ]
+        );
+        assert_eq!(candidate_groups(&t("vitamin c")), vec![vec!["vitamin".to_string()]]);
+        assert_eq!(candidate_groups(&t(r#"sample "2""#)), vec![vec!["sample".to_string()]]);
+        assert_eq!(
+            candidate_groups(&and(t("sample"), or(t("delta"), t("2")))),
+            vec![vec!["sample".to_string()]]
+        );
+        assert!(candidate_groups(&t("2")).is_empty());
+        assert!(candidate_groups(&t("the")).is_empty());
     }
 
     #[test]

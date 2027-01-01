@@ -398,9 +398,14 @@ pub fn handle_offerfiles(
             if file.media.any() {
                 state.file_slab.merge_media(&file.hash, file.media.to_media(&state.file_slab.codecs));
             }
-            state
-                .file_slab
-                .set_user_rating(&file.hash, client.user_hash, file.media.file_rating);
+            // Issue #89: an invalid/out-of-range 0xF7 (e.g. 0 or 6) must be
+            // ignored rather than treated like an omitted tag that retracts
+            // the publisher's previous valid vote.
+            if file.media.file_rating.is_some() || !file.media.file_rating_other {
+                state
+                    .file_slab
+                    .set_user_rating(&file.hash, client.user_hash, file.media.file_rating);
+            }
         }
 
         if tracing::enabled!(tracing::Level::DEBUG) {

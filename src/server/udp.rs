@@ -4542,6 +4542,12 @@ mod registration_tests {
         assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, Some(4))).unwrap()), (1, 0));
         assert_eq!(read_both(&state, fh), (Some(0x42E5), Some(0x42E5)));
 
+        // Issue #89: invalid votes (6 and 0) from existing voter p1 must be
+        // ignored and preserve its prior valid vote (0x42E5).
+        assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, Some(6))).unwrap()), (1, 0));
+        assert_eq!(handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, 1000, Some(0))).unwrap()), (1, 0));
+        assert_eq!(read_both(&state, fh), (Some(0x42E5), Some(0x42E5)));
+
         // Invalid votes (0 and 6) add no rating; size-mismatch offer is rejected.
         assert_eq!(handle_offerfiles(&state, &mut p4, parse_offerfiles(&build_offer(fh, 1000, Some(0))).unwrap()), (1, 0));
         assert_eq!(handle_offerfiles(&state, &mut p4, parse_offerfiles(&build_offer(fh, 1000, Some(6))).unwrap()), (1, 0));
@@ -4576,6 +4582,109 @@ mod registration_tests {
             .find(|t| t.name == TagName::Byte(FT_FILERATING))
             .expect("classic TCP result must carry FT_FILERATING");
         assert!(matches!(ft_tag.value, TagValue::U32(0x21FF))); // 1/3 = 33%, 5*51 = 255
+    }
+
+    #[test]
+    fn invalid_file_rating_on_reoffer_preserves_prior_vote_issue_89() {
+        use crate::server::offerfiles::{handle_offerfiles, parse_offerfiles};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let build_offer = |hash: [u8; 16], rating: Option<u8>| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&hash);
+            p.extend_from_slice(&SELF_COMPLETE_ID.to_le_bytes());
+            p.extend_from_slice(&SELF_COMPLETE_PORT.to_le_bytes());
+            let tag_count: u32 = if rating.is_some() { 3 } else { 2 };
+            p.extend_from_slice(&tag_count.to_le_bytes());
+            p.extend_from_slice(&[0x95, FT_FILENAME]);
+            p.extend_from_slice(b"r.bin");
+            p.extend_from_slice(&[0x83, FT_FILESIZE]);
+            p.extend_from_slice(&1000u32.to_le_bytes());
+            if let Some(r) = rating {
+                p.extend_from_slice(&[0x89, FT_FILERATING, r]);
+            }
+            p
+        };
+        let state = ServerState::for_test();
+        let fh = [0x89u8; 16];
+        let uh = [0x89u8; 16];
+        state.register_synthetic_client(
+            uh,
+            u32::from_le_bytes([198, 51, 100, 89]),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 89)),
+            "p".into(),
+            "??".into(),
+            "test".into(),
+            0,
+        );
+        let mut p1 = state.clients.get(&uh).unwrap().clone();
+
+        for (val, expected) in [
+            (Some(4), Some(0x64CC)),
+            (Some(4), Some(0x64CC)),
+            (Some(6), Some(0x64CC)), // invalid -> ignored, keeps 4
+            (Some(5), Some(0x64FF)),
+            (Some(0), Some(0x64FF)), // invalid -> ignored, keeps 5
+            (Some(3), Some(0x6499)),
+            (None, None),            // omitted -> clears vote
+        ] {
+            assert_eq!(
+                handle_offerfiles(&state, &mut p1, parse_offerfiles(&build_offer(fh, val)).unwrap()),
+                (1, 0)
+            );
+            assert_eq!(state.file_slab.rating_of_hash(&fh), expected, "after val={val:?}");
+        }
+    }
+
+    #[test]
+    fn udp_search_handles_stop_words_and_short_terms_issue_88() {
+        use crate::proto::search::{BoolOp, SearchNode};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        for drop_unknown in [true, false] {
+            let state = ServerState::for_test();
+            let mut cfg = (**state.live_cfg.load()).clone();
+            cfg.limits.search_drop_unknown_words = drop_unknown;
+            state.live_cfg.store(Arc::new(cfg));
+
+            for (i, name) in [
+                "Sample.2.mkv",
+                "Sample.3.mkv",
+                "Sample.Delta.mkv",
+                "Map of the Valley.mkv",
+                "Map of a Valley.mkv",
+                "Vitamin C guide.pdf",
+                "Vitamin D guide.pdf",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let h = [(i + 1) as u8; 16];
+                state.add_file_with_source(h, 1000, name.into(), (h, ip, 4662, true));
+            }
+            let run = |q: SearchNode| -> Vec<String> {
+                let mut v: Vec<String> = udp_search_ranked(&state, q, SearchReplyCaps::MODERN)
+                    .into_iter()
+                    .map(|r| r.name().to_string())
+                    .collect();
+                v.sort();
+                v
+            };
+            let t = |s: &str| SearchNode::Term(s.into());
+            let and = |a, b| SearchNode::Bool(BoolOp::And, Box::new(a), Box::new(b));
+            let or = |a, b| SearchNode::Bool(BoolOp::Or, Box::new(a), Box::new(b));
+
+            assert_eq!(run(t("sample")), vec!["Sample.2.mkv", "Sample.3.mkv", "Sample.Delta.mkv"]);
+            assert_eq!(run(t("sample 2")), vec!["Sample.2.mkv"]);
+            assert_eq!(run(t(r#"sample "2""#)), vec!["Sample.2.mkv"]);
+            assert_eq!(run(and(t("sample"), or(t("delta"), t("2")))), vec!["Sample.2.mkv", "Sample.Delta.mkv"]);
+            assert_eq!(run(t("map of the valley")), vec!["Map of the Valley.mkv"]);
+            assert_eq!(run(t("vitamin c")), vec!["Vitamin C guide.pdf"]);
+            assert!(run(t("2")).is_empty());
+            assert!(run(t("the")).is_empty());
+        }
     }
 }
 
