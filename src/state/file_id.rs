@@ -997,6 +997,32 @@ impl FileSlab {
         (false, None)
     }
 
+    /// Update `(ipv4, port)` on `user_hash`'s source entry in file `id`
+    /// (issue #92). Returns `Some(r.hash)` if the endpoint changed or if
+    /// `return_hash_if_present` is true (e.g. LowID → HighID promotion).
+    pub fn update_user_source_endpoint(
+        &self,
+        id: FileId,
+        user_hash: &FileHash,
+        ipv4: u32,
+        port: u16,
+        return_hash_if_present: bool,
+    ) -> Option<FileHash> {
+        let shard = self.shards.get(id_shard(id))?;
+        let mut sh = shard.write().unwrap();
+        let r = sh.records.get_mut(id_index(id))?;
+        if !r.alive() {
+            return None;
+        }
+        let existing = r.sources.iter_mut().find(|s| &s.user_hash == user_hash)?;
+        let changed = existing.ipv4 != ipv4 || existing.port() != port;
+        if changed {
+            existing.ipv4 = ipv4;
+            existing.set_port(port);
+        }
+        (changed || return_hash_if_present).then_some(r.hash)
+    }
+
     /// Iterate every LIVE record, calling `f(id, &record)`. Replaces
     /// `files.iter()`. Locks one shard at a time (read), so writers to other
     /// shards proceed; within a shard, writers wait — same granularity as the

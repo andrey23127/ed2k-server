@@ -646,7 +646,7 @@ pub fn high_id_from_ip(ip: IpAddr) -> Option<u32> {
     }
 }
 
-fn is_routable(ip: IpAddr) -> bool {
+pub(crate) fn is_routable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             !v4.is_loopback()

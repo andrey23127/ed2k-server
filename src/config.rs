@@ -1156,6 +1156,21 @@ pub struct NetworkConfig {
     /// `OP_CALLBACK_FAIL`. Default on.
     #[serde(default = "default_true")]
     pub ipv6_callback: bool,
+
+    /// In-session IPv4 firewall/port recheck (issue #92): accept
+    /// `OP_RECHECKFIREWALL` (0x27) and advertise `SRVFLG_FIREWALL_RECHECK`
+    /// (`0x0080_0000`) in `OP_IDCHANGE` (TCP only). Default on.
+    #[serde(default = "default_true")]
+    pub firewall_recheck: bool,
+
+    /// Minimum interval between accepted `OP_RECHECKFIREWALL` requests per
+    /// session, in seconds. Default 120.
+    #[serde(default = "default_firewall_recheck_interval_secs")]
+    pub firewall_recheck_interval_secs: u64,
+}
+
+fn default_firewall_recheck_interval_secs() -> u64 {
+    120
 }
 
 fn default_listen_ip6() -> String {

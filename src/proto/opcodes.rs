@@ -65,6 +65,11 @@ pub const OP_IPV6_CALLBACK_REQUEST: u8 = 0x64;
 // Sent only to a server that announced `ST_IPV6_CALLBACK`; the server sends
 // `0x26` only to a target that has done so.
 pub const OP_IPV6_CALLBACK_OPTIN: u8 = 0x65;
+/// Client→server (issue #92): ask the server to re-test the client's IPv4
+/// reachability / port inside the live session (`<tcp_port u16 LE>`, or empty
+/// / 0 for the current port). Negotiated by `SRVFLG_FIREWALL_RECHECK` in
+/// `OP_IDCHANGE`.
+pub const OP_RECHECKFIREWALL: u8 = 0x27;
 
 // Server → Client (TCP)
 pub const OP_REJECT: u8 = 0x05;
@@ -267,6 +272,12 @@ pub const SRVFLG_HOLEPUNCH_EXT: u32 = 0x0010_0000;
 /// (NAT wake); 0x400000 is the next free bit.
 pub const SRVFLG_IPV6_PROBE: u32 = 0x0040_0000;
 
+/// `OP_IDCHANGE` TCP flag (issue #92): this server accepts
+/// `OP_RECHECKFIREWALL` (0x27) for in-session IPv4 HighID recovery and port
+/// updates. Matches eNode-go's `FlagFirewallRecheck`. Never set in UDP status
+/// flags (where bit 0x0080_0000 is reserved separately).
+pub const SRVFLG_FIREWALL_RECHECK: u32 = 0x0080_0000;
+
 // OFFERFILES self-source markers - SPEC.md §3.3
 pub const SELF_COMPLETE_ID: u32 = 0xFBFB_FBFB;
 pub const SELF_COMPLETE_PORT: u16 = 0xFBFB;
@@ -290,6 +301,7 @@ pub fn opcode_name_c2s(op: u8) -> &'static str {
         OP_IPV6_UPDATE => "IPV6_UPDATE",
         OP_IPV6_CALLBACK_REQUEST => "IPV6_CALLBACK_REQUEST",
         OP_IPV6_CALLBACK_OPTIN => "IPV6_CALLBACK_OPTIN",
+        OP_RECHECKFIREWALL => "RECHECKFIREWALL",
         _ => "UNKNOWN",
     }
 }
@@ -387,5 +399,38 @@ mod capability_tests {
             assert_eq!(seen & bit, 0, "0x{bit:04X} collides with an earlier flag");
             seen |= bit;
         }
+    }
+
+    #[test]
+    fn firewall_recheck_opcode_and_tcp_flag_do_not_collide() {
+        assert_eq!(OP_RECHECKFIREWALL, 0x27);
+        let used_c2s = [
+            OP_LOGINREQUEST,
+            OP_GETSERVERLIST,
+            OP_OFFERFILES,
+            OP_SEARCHREQUEST,
+            OP_DISCONNECT,
+            OP_GETSOURCES,
+            OP_SEARCH_USER,
+            OP_CALLBACKREQUEST,
+            OP_QUERY_MORE_RESULT,
+            OP_GETSOURCES_OBFU,
+            OP_LOWID_HOLEPUNCH_REQUEST,
+            OP_IPV6_UPDATE,
+            OP_IPV6_CALLBACK_REQUEST,
+            OP_IPV6_CALLBACK_OPTIN,
+        ];
+        assert!(!used_c2s.contains(&OP_RECHECKFIREWALL));
+        assert_eq!(SRVFLG_FIREWALL_RECHECK, 0x0080_0000);
+        assert_eq!(SRVFLG_FIREWALL_RECHECK.count_ones(), 1);
+        let used_tcp = 0x0000_059D
+            | 0x0000_1000
+            | SRVFLG_IPV6
+            | SRVFLG_IPV6_UPDATE
+            | SRVFLG_LOWID_HOLEPUNCH
+            | SRVFLG_HOLEPUNCH_EXT
+            | SRVFLG_IPV6_PROBE;
+        assert_eq!(used_tcp & SRVFLG_FIREWALL_RECHECK, 0);
+        assert_eq!(SERVER_UDP_FLAGS & SRVFLG_FIREWALL_RECHECK, 0);
     }
 }

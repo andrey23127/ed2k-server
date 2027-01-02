@@ -143,6 +143,11 @@ ipv6_publish_sources = true
 # OP_SERVERIDENT only to clients that announced IPv6; in force only with
 # ipv6_publish_sources and an active ipv6_probe.
 # ipv6_callback = true
+# In-session IPv4 firewall/port recheck (issue #92): advertise TCP flag
+# 0x00800000 in OP_IDCHANGE and accept OP_RECHECKFIREWALL (0x27).
+# firewall_recheck = true
+# Minimum seconds between accepted OP_RECHECKFIREWALL requests per session.
+# firewall_recheck_interval_secs = 120
 
 [limits]
 max_clients = 5000

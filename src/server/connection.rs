@@ -274,6 +274,11 @@ pub(crate) struct SessionAdmission {
     /// server list (see `login::ident_at_login`). The OFFERFILES v1 contract
     /// promises one advertisement per connection.
     pub ident_sent: bool,
+    /// In-session `OP_RECHECKFIREWALL` (0x27) throttle & generation (issue #92).
+    pub recheck_last: Option<std::time::Instant>,
+    pub recheck_in_flight: bool,
+    pub recheck_gen: u64,
+    pub recheck_tx: mpsc::Sender<crate::server::firewall_recheck::RecheckResult>,
 }
 
 pub async fn handle_connection(
@@ -341,6 +346,8 @@ pub async fn handle_admitted_connection(
     // A closed channel's recv() resolves to None at once; the select! arm below
     // only matches Some, so it is simply skipped, not spun on.
     let mut rx: mpsc::Receiver<Frame> = mpsc::channel(1).1;
+    let (recheck_tx, mut recheck_rx) =
+        mpsc::channel::<crate::server::firewall_recheck::RecheckResult>(1);
 
     // Per-connection buffer of search results not yet sent to this client.
     // SEARCHREQUEST fills it; QUERY_MORE_RESULT (0x21) drains it page by page.
@@ -350,6 +357,10 @@ pub async fn handle_admitted_connection(
         relay: crate::admission::RelayBudget::new(&state.admission.cfg),
         offer_bucket: None,
         ident_sent: false,
+        recheck_last: None,
+        recheck_in_flight: false,
+        recheck_gen: 0,
+        recheck_tx,
     };
 
     if live.log.connection_trace {
@@ -621,6 +632,24 @@ pub async fn handle_admitted_connection(
                           "address banned as a bot — closing its connection");
                     *state.block_stats.entry("bot_kick".to_string()).or_insert(0) += 1;
                     break;
+                }
+            }
+            Some(res) = recheck_rx.recv() => {
+                if res.gen == sess.recheck_gen {
+                    sess.recheck_in_flight = false;
+                    if let Some(c) = client.as_mut() {
+                        if let Some(frame) = crate::server::firewall_recheck::apply_recheck_result(
+                            &cfg, &state, c, peer.port(), res,
+                        ) {
+                            if let Err(e) = framed.send(frame).await {
+                                debug!(ip = %peer.ip(), error = %e, "send error on recheck IDCHANGE");
+                                break;
+                            }
+                            reclaim_framed_buffers(&mut framed);
+                            account_framed_buffers(&state, &framed, &mut accounted_bufs);
+                            last_activity = tokio::time::Instant::now();
+                        }
+                    }
                 }
             }
             Some(mut frame) = rx.recv() => {
@@ -1515,6 +1544,66 @@ async fn dispatch(
             };
             let outcome = apply_ipv6_callback_optin(state, c, &frame.payload);
             debug!(ip = %peer.ip(), ?outcome, "IPv6 callback opt-in");
+        }
+
+        OP_RECHECKFIREWALL => {
+            // Issue #92: in-session IPv4 firewall / port recheck.
+            let Some(c) = client.as_ref() else {
+                return Err(anyhow::anyhow!("RECHECKFIREWALL before login"));
+            };
+            let live = state.live_cfg.load();
+            if !live.network.firewall_recheck {
+                return Ok(());
+            }
+            let Some(req_port) =
+                crate::server::firewall_recheck::parse_port(&frame.payload, c.port)
+            else {
+                crate::server::holepunch::count(state, "firewall_recheck_bad_len");
+                return Ok(());
+            };
+            if sess.recheck_in_flight {
+                crate::server::holepunch::count(state, "firewall_recheck_in_flight");
+                return Ok(());
+            }
+            let interval =
+                std::time::Duration::from_secs(live.network.firewall_recheck_interval_secs);
+            if sess.recheck_last.is_some_and(|t| t.elapsed() < interval) {
+                crate::server::holepunch::count(state, "firewall_recheck_throttled");
+                return Ok(());
+            }
+            sess.recheck_last = Some(std::time::Instant::now());
+            sess.recheck_gen = sess.recheck_gen.wrapping_add(1);
+            let gen = sess.recheck_gen;
+            if c.is_high_id && req_port == c.port {
+                crate::server::holepunch::count(state, "firewall_recheck_noop");
+                let frame = crate::server::login::build_idchange(cfg, state, c, peer.port());
+                framed.send(frame).await?;
+                return Ok(());
+            }
+            sess.recheck_in_flight = true;
+            let state_bg = Arc::clone(state_arc);
+            let tx = sess.recheck_tx.clone();
+            let peer_ip = peer.ip();
+            let user_hash = c.user_hash;
+            let server_flags = c.server_flags;
+            tokio::spawn(async move {
+                let verified = crate::server::firewall_recheck::verify_recheck_endpoint(
+                    &state_bg,
+                    peer_ip,
+                    req_port,
+                    user_hash,
+                    server_flags,
+                    false,
+                )
+                .await;
+                let _ = tx
+                    .send(crate::server::firewall_recheck::RecheckResult {
+                        gen,
+                        requested_port: req_port,
+                        verified,
+                    })
+                    .await;
+            });
         }
 
         OP_LOWID_HOLEPUNCH_REQUEST => {

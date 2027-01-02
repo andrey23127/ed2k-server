@@ -72,6 +72,9 @@ pub struct UdpServer {
     /// 16-byte secret for server-to-server UDP obfuscation. Resolved once
     /// at bind time from config (hex string) or randomly generated.
     seckey: [u8; 16],
+    /// True only on wildcard IPv4 sockets where Linux `IP_PKTINFO` was enabled
+    /// (issue #94). Explicit binds and IPv6 sockets leave this false.
+    pktinfo_enabled: bool,
 }
 
 /// Resolve the 16-byte server secret from config. Accepts a 32-char hex
@@ -338,7 +341,8 @@ impl UdpServer {
     pub async fn bind(cfg: Arc<Config>, state: Arc<ServerState>, seckey: [u8; 16]) -> Result<Self> {
         let bind_addr = format!("{}:{}", cfg.network.listen_ip, cfg.network.udp_port());
         let socket = UdpSocket::bind(&bind_addr).await?;
-        tracing::info!(addr = %bind_addr, "UDP listener ready");
+        let pktinfo_enabled = crate::server::udp_pktinfo::enable_ipv4_pktinfo(&socket);
+        tracing::info!(addr = %bind_addr, pktinfo = pktinfo_enabled, "UDP listener ready");
         let socket = Arc::new(socket);
         state
             .udp_sockets
@@ -348,6 +352,7 @@ impl UdpServer {
             state,
             socket,
             seckey,
+            pktinfo_enabled,
         })
     }
 
@@ -399,6 +404,7 @@ impl UdpServer {
             state,
             socket: Arc::new(socket),
             seckey,
+            pktinfo_enabled: false,
         })
     }
 
@@ -413,7 +419,8 @@ impl UdpServer {
     ) -> Result<Self> {
         let bind_addr = format!("{}:{}", cfg.network.listen_ip, port);
         let socket = UdpSocket::bind(&bind_addr).await?;
-        tracing::info!(addr = %bind_addr, "additional UDP listener ready");
+        let pktinfo_enabled = crate::server::udp_pktinfo::enable_ipv4_pktinfo(&socket);
+        tracing::info!(addr = %bind_addr, pktinfo = pktinfo_enabled, "additional UDP listener ready");
         let socket = Arc::new(socket);
         state.udp_sockets.insert(port, Arc::clone(&socket));
         Ok(Self {
@@ -421,6 +428,7 @@ impl UdpServer {
             state,
             socket,
             seckey,
+            pktinfo_enabled,
         })
     }
 
@@ -437,7 +445,13 @@ impl UdpServer {
         // getsockname() system call per obfuscated datagram.
         let local_port = self.socket.local_addr().map(|a| a.port()).unwrap_or(0);
         loop {
-            let (len, peer) = match self.socket.recv_from(&mut buf).await {
+            let (len, peer, local_ip) = match crate::server::udp_pktinfo::recv_from_with_local_v4(
+                &self.socket,
+                &mut buf,
+                self.pktinfo_enabled,
+            )
+            .await
+            {
                 Ok(x) => x,
                 Err(e) => {
                     warn!(error = %e, "UDP recv error");
@@ -556,7 +570,7 @@ impl UdpServer {
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let random_part =
                                 u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                            if let Err(e) = self.reply_to_obf_ping(peer, random_part).await {
+                            if let Err(e) = self.reply_to_obf_ping(peer, random_part, local_ip).await {
                                 debug!(
                                     ip = %peer.ip(),
                                     error = %e,
@@ -842,7 +856,7 @@ impl UdpServer {
                                     opcode = decoded_buf[1];
                                     payload = &decoded_buf[2..];
                                     if let Err(e) =
-                                        self.dispatch(opcode, payload, peer, Some((key, 2))).await
+                                        self.dispatch(opcode, payload, peer, Some((key, 2)), local_ip).await
                                     {
                                         debug!(ip = %peer.ip(), error = %e, "rescued datagram: handler error");
                                     }
@@ -854,7 +868,7 @@ impl UdpServer {
                                         data[0], data[1], data[2], data[3],
                                     ]);
                                     if let Err(e) =
-                                        self.reply_to_obf_ping(peer, random_part).await
+                                        self.reply_to_obf_ping(peer, random_part, local_ip).await
                                     {
                                         debug!(ip = %peer.ip(), error = %e,
                                                "failed to send OBF ping reply");
@@ -886,7 +900,7 @@ impl UdpServer {
                 }
             }
 
-            if let Err(e) = self.dispatch(opcode, payload, peer, obf_ctx).await {
+            if let Err(e) = self.dispatch(opcode, payload, peer, obf_ctx, local_ip).await {
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     debug!(ip = %peer.ip(), opcode = format!("0x{opcode:02x}"), error = %e, "UDP handler error");
                 }
@@ -912,8 +926,9 @@ impl UdpServer {
         bytes: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
     ) -> std::io::Result<usize> {
-        send_reply(&self.socket, bytes, peer, obf).await
+        send_reply_from(&self.socket, bytes, peer, obf, local_ip, Some(&self.state)).await
     }
 
     /// Lugdunum's NAT callback (`server::lugdunum_natt`): forward a 0xA6 to
@@ -1059,6 +1074,7 @@ impl UdpServer {
         payload: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<()> {
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!(
@@ -1145,8 +1161,8 @@ impl UdpServer {
         }
 
         match opcode {
-            OP_GLOB_GETSOURCES => self.handle_getsources_single(payload, peer, obf).await,
-            OP_GLOB_GETSOURCES2 => self.handle_getsources_multi(payload, peer, obf).await,
+            OP_GLOB_GETSOURCES => self.handle_getsources_single(payload, peer, obf, local_ip).await,
+            OP_GLOB_GETSOURCES2 => self.handle_getsources_multi(payload, peer, obf, local_ip).await,
             OP_SERVER_NATT_KEEPALIVE => {
                 // NAT-traversal keepalive: payload is the sender's 16-byte
                 // userhash. Record the EXTERNAL UDP port we saw it arrive from
@@ -1357,7 +1373,7 @@ impl UdpServer {
                 self.handle_nat_callback(payload, peer, obf).await;
                 Ok(())
             }
-            OP_GLOB_SERVSTATREQ => self.handle_servstat(payload, peer, obf).await,
+            OP_GLOB_SERVSTATREQ => self.handle_servstat(payload, peer, obf, local_ip).await,
             // 0x97 = GLOBSERVSTATRES — seed server responding to our keepalive ping
             0x97 => {
                 // Before handle_pingreply, which would otherwise read the
@@ -1365,7 +1381,7 @@ impl UdpServer {
                 self.confirm_server_registration(payload, peer).await;
                 self.handle_pingreply(payload, peer, obf.is_some()).await
             }
-            OP_SERVER_DESC_REQ => self.handle_server_desc(payload, peer, obf).await,
+            OP_SERVER_DESC_REQ => self.handle_server_desc(payload, peer, obf, local_ip).await,
             // A peer server's answer to our own 0xA2 (Peers tab).
             OP_SERVER_DESC_RES => self.handle_server_desc_res(payload, peer),
             // 0x92 and 0x98 carry the same payload — a bare expression tree
@@ -1376,6 +1392,7 @@ impl UdpServer {
                     payload,
                     peer,
                     obf,
+                    local_ip,
                     SearchReplyCaps {
                         new_tags: false,
                         large_files: false,
@@ -1386,7 +1403,7 @@ impl UdpServer {
             // 0x90 carries a leading tag set before the expression tree;
             // option 0x0E bit 0 selects compact tags and >4 GiB results.
             OP_GLOB_SEARCHREQ3 => match parse_searchreq3(payload) {
-                Some((tree, caps)) => self.handle_search(tree, peer, obf, caps).await,
+                Some((tree, caps)) => self.handle_search(tree, peer, obf, local_ip, caps).await,
                 None => {
                     debug!(ip = %peer.ip(), "0x90: malformed tag set — dropping");
                     Ok(())
@@ -1410,7 +1427,7 @@ impl UdpServer {
                 let data = crate::server::gossip::build_server_list_res(&self.state).await;
                 if data.len() > 3 {
                     // only send if we have servers
-                    self.reply(&data, peer, obf).await?;
+                    self.reply(&data, peer, obf, local_ip).await?;
                     debug!(ip = %peer.ip(), "server_list_req(0xA0): registered + sent list");
                 }
                 Ok(())
@@ -1429,7 +1446,7 @@ impl UdpServer {
                 }
                 let data = crate::server::gossip::build_server_list_res(&self.state).await;
                 if data.len() > 3 {
-                    self.reply(&data, peer, obf).await?;
+                    self.reply(&data, peer, obf, local_ip).await?;
                     debug!(ip = %peer.ip(), "server_list_req2(0xA4): sent list");
                 }
                 Ok(())
@@ -1451,6 +1468,7 @@ impl UdpServer {
         payload: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<()> {
         // 0x9A is a BATCH: the payload is a plain run of 16-byte hashes, and
         // eMule packs up to 31 of them into one datagram
@@ -1472,7 +1490,7 @@ impl UdpServer {
         for chunk in payload.chunks_exact(16).take(MAX_BATCH) {
             let mut hash = [0u8; 16];
             hash.copy_from_slice(chunk);
-            self.send_found_sources(&hash, peer, obf).await?;
+            self.send_found_sources(&hash, peer, obf, local_ip).await?;
         }
         Ok(())
     }
@@ -1513,6 +1531,7 @@ impl UdpServer {
         payload: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<()> {
         // Cap the fan-out: each record yields its own reply datagram, so one
         // inbound packet must not become an unbounded outbound burst.
@@ -1581,7 +1600,7 @@ impl UdpServer {
             if self.state.size_mismatch(&hash, size, true, peer.ip()) {
                 continue;
             }
-            self.send_found_sources(&hash, peer, obf).await?;
+            self.send_found_sources(&hash, peer, obf, local_ip).await?;
         }
         Ok(())
     }
@@ -1592,6 +1611,7 @@ impl UdpServer {
         hash: &[u8; 16],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<()> {
         // The filter applies here too: a UDP source query is another way to start
         // a download, so a withheld file must stop being served on this channel
@@ -1607,7 +1627,7 @@ impl UdpServer {
             out.put_u8(OP_GLOB_FOUNDSOURCES);
             out.put_slice(hash);
             out.put_u8(0);
-            self.reply(&out, peer, obf).await?;
+            self.reply(&out, peer, obf, local_ip).await?;
             return Ok(());
         }
 
@@ -1733,7 +1753,7 @@ impl UdpServer {
         out.put_u8(emitted);
         out.put_slice(&entries);
 
-        self.reply(&out, peer, obf).await?;
+        self.reply(&out, peer, obf, local_ip).await?;
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!(ip = %peer.ip(), hash = hex::encode(hash), sources = emitted, "glob_getsources");
         }
@@ -1757,6 +1777,7 @@ impl UdpServer {
         payload: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<()> {
         let challenge = if payload.len() >= 4 {
             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
@@ -1878,7 +1899,7 @@ impl UdpServer {
         }
         // Short form: 12 bytes payload (just challenge+users+files)
 
-        self.reply(&out, peer, obf).await?;
+        self.reply(&out, peer, obf, local_ip).await?;
 
         // After replying plain to a server probe (0x55AA marker), ALSO send
         // an OBFUSCATED copy of the same 0x97 to seed's portUDPobf if we
@@ -2132,7 +2153,12 @@ impl UdpServer {
         found
     }
 
-    async fn reply_to_obf_ping(&self, peer: SocketAddr, random_part: u32) -> Result<()> {
+    async fn reply_to_obf_ping(
+        &self,
+        peer: SocketAddr,
+        random_part: u32,
+        local_ip: Option<std::net::Ipv4Addr>,
+    ) -> Result<()> {
         // Build the inner eD2k 0x97 GLOBSERVSTATRES message (same fields as
         // handle_servstat's extended form).
         let users = self.state.client_count() as u32;
@@ -2210,7 +2236,14 @@ impl UdpServer {
             0xa5,
         );
 
-        self.socket.send_to(&wire, peer).await?;
+        crate::server::udp_pktinfo::send_to_with_local_v4(
+            &self.socket,
+            &wire,
+            peer,
+            local_ip,
+            Some(&self.state),
+        )
+        .await?;
         Ok(())
     }
 
@@ -2603,6 +2636,7 @@ impl UdpServer {
         payload: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<()> {
         // Read server name/desc/version from live_cfg (hot-reloadable).
         let live = self.state.live_cfg.load();
@@ -2717,7 +2751,7 @@ impl UdpServer {
                         | crate::server::login::NATT_IPV6_FOREIGN,
                 );
             }
-            self.reply(&new_pkt, peer, obf).await?;
+            self.reply(&new_pkt, peer, obf, local_ip).await?;
         } else {
             // ─── OLD FORMAT ONLY (legacy clients: <name_len><name><desc_len><desc>)
             let mut old_pkt = BytesMut::new();
@@ -2727,7 +2761,7 @@ impl UdpServer {
             old_pkt.put_slice(name.as_bytes());
             old_pkt.put_u16_le(desc.len() as u16);
             old_pkt.put_slice(desc.as_bytes());
-            self.reply(&old_pkt, peer, obf).await?;
+            self.reply(&old_pkt, peer, obf, local_ip).await?;
         }
 
         // Debug level: every client asks for the description, so at info this
@@ -2785,6 +2819,7 @@ impl UdpServer {
         payload: &[u8],
         peer: SocketAddr,
         obf: Option<(u32, u8)>,
+        local_ip: Option<std::net::Ipv4Addr>,
         caps: SearchReplyCaps,
     ) -> Result<()> {
         let tree = match parse_search(payload) {
@@ -2822,7 +2857,10 @@ impl UdpServer {
             let mut sent = 0;
             for entry in ranked {
                 let out = udp_search_datagram(&state, &entry, caps.new_tags);
-                if send_reply(&socket, &out, peer, obf).await.is_err() {
+                if send_reply_from(&socket, &out, peer, obf, local_ip, Some(&state))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 sent += 1;
@@ -3202,8 +3240,24 @@ pub(crate) async fn send_reply(
     peer: SocketAddr,
     obf: Option<(u32, u8)>,
 ) -> std::io::Result<usize> {
+    send_reply_from(socket, bytes, peer, obf, None, None).await
+}
+
+/// Like `send_reply`, pinning the outgoing IPv4 source address to `local_ip`
+/// when provided (issue #94).
+pub(crate) async fn send_reply_from(
+    socket: &UdpSocket,
+    bytes: &[u8],
+    peer: SocketAddr,
+    obf: Option<(u32, u8)>,
+    local_ip: Option<std::net::Ipv4Addr>,
+    state: Option<&ServerState>,
+) -> std::io::Result<usize> {
     match obf {
-        None => socket.send_to(bytes, peer).await,
+        None => {
+            crate::server::udp_pktinfo::send_to_with_local_v4(socket, bytes, peer, local_ip, state)
+                .await
+        }
         Some((key, formula)) => {
             use crate::proto::server_obfuscation::{encode, encode_with_obfbyte};
             let rng_seed = std::time::SystemTime::now()
@@ -3238,7 +3292,8 @@ pub(crate) async fn send_reply(
                 1 => encode_with_obfbyte(bytes, key, rng_seed, 0x6b),
                 _ => encode_with_obfbyte(bytes, key, rng_seed, 0xa5),
             };
-            socket.send_to(&wire, peer).await
+            crate::server::udp_pktinfo::send_to_with_local_v4(socket, &wire, peer, local_ip, state)
+                .await
         }
     }
 }
@@ -3433,7 +3488,7 @@ mod registration_tests {
                 .block_on(async { UdpSocket::bind("127.0.0.1:0").await })
                 .unwrap(),
         );
-        UdpServer { cfg, state, socket, seckey: [0; 16] }
+        UdpServer { cfg, state, socket, seckey: [0; 16], pktinfo_enabled: false }
     }
 
     /// A proof-form 0x9F (#40): accepted from any address with the right
@@ -3480,26 +3535,26 @@ mod registration_tests {
         };
         let elsewhere = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(5, 6, 7, 8)), 40000);
         let count = |k: &str| srv.state.block_stats.get(k).map_or(0, |v| *v);
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(1, mac(&token, &uh, 1)), elsewhere, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(1, mac(&token, &uh, 1)), elsewhere, None, None).await.unwrap();
         assert_eq!(count("natt_9f_proof"), 1);
         assert_eq!(count("natt_9f_proof_other_ip"), 1);
         assert_eq!(srv.state.natt_udp_ip.get(&uh).map(|a| *a), Some(elsewhere.ip()));
         // The same datagram again, from yet another address: a replay.
         let third = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9)), 1);
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(1, mac(&token, &uh, 1)), third, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(1, mac(&token, &uh, 1)), third, None, None).await.unwrap();
         assert_eq!(count("natt_9f_proof_replay"), 1);
         assert_eq!(srv.state.natt_udp_ip.get(&uh).map(|a| *a), Some(elsewhere.ip()));
         // A wrong mac.
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, [0; 16]), third, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, [0; 16]), third, None, None).await.unwrap();
         assert_eq!(count("natt_9f_proof_bad"), 1);
         // The next counter is good again; the old token form still works.
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), third, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), third, None, None).await.unwrap();
         assert_eq!(count("natt_9f_proof"), 2);
         // The 0.9.87 token form is no credential: from another address it
         // moves nothing.
         let mut old = uh.to_vec();
         old.extend_from_slice(&token);
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &old, elsewhere, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &old, elsewhere, None, None).await.unwrap();
         assert_eq!(count("natt_9f_token_form_ignored"), 1);
         assert_eq!(count("natt_9f_wrong_ip"), 1);
         assert_eq!(srv.state.natt_udp_ip.get(&uh).map(|a| *a), Some(third.ip()));
@@ -3511,8 +3566,8 @@ mod registration_tests {
         cfg.network.lugdunum_natt = true;
         srv.state.live_cfg.store(Arc::new(cfg));
         srv.state.natt_keepalive_seen.insert(uh, true);
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, elsewhere, None).await.unwrap();
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), third, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, elsewhere, None, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), third, None, None).await.unwrap();
         assert_eq!(count("natt_9f_proof"), 3);
         assert_eq!(srv.state.natt_udp_ip.get(&uh).map(|a| *a), Some(third.ip()));
     }
@@ -3627,7 +3682,7 @@ mod registration_tests {
             .last_activity_ms
             .store(123, std::sync::atomic::Ordering::Relaxed);
         let wrong_peer: SocketAddr = "9.9.9.9:40000".parse().unwrap();
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, wrong_peer, None)
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, wrong_peer, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -3674,23 +3729,23 @@ mod registration_tests {
         srv.state.natt_keepalive_waiters.entry(uh).or_default().push(tx);
 
         // Non-proof IPv6 0x9F (16-byte hash and 32-byte legacy token form) must be ignored.
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, v6_peer, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &uh, v6_peer, None, None).await.unwrap();
         assert_eq!(count("natt_9f_v6_no_proof"), 1);
         let mut legacy_tok = uh.to_vec();
         legacy_tok.extend_from_slice(&token);
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &legacy_tok, v6_peer, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &legacy_tok, v6_peer, None, None).await.unwrap();
         assert_eq!(count("natt_9f_token_form_ignored"), 1);
         assert_eq!(count("natt_9f_v6_no_proof"), 2);
         assert!(srv.state.natt_udp6.get(&uh).is_none());
 
         // Bad MAC IPv6 proof is rejected.
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(1, [0; 16]), v6_peer, None).await.unwrap();
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(1, [0; 16]), v6_peer, None, None).await.unwrap();
         assert_eq!(count("natt_9f_proof_bad"), 1);
         assert!(srv.state.natt_udp6.get(&uh).is_none());
 
         // Seed IPv4 NAT-T counter = 2 via IPv4 proof from another IP.
         let v4_other: SocketAddr = "9.9.9.9:40001".parse().unwrap();
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), v4_other, None)
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), v4_other, None, None)
             .await
             .unwrap();
         assert_eq!(count("natt_9f_proof"), 1);
@@ -3702,7 +3757,7 @@ mod registration_tests {
         let _ = rx_waiter.try_recv();
 
         // Replaying IPv4 counter 2 over IPv6 must fail as replay.
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), v6_peer, None)
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(2, mac(&token, &uh, 2)), v6_peer, None, None)
             .await
             .unwrap();
         assert_eq!(count("natt_9f_proof_replay"), 1);
@@ -3716,7 +3771,7 @@ mod registration_tests {
             .unwrap()
             .last_activity_ms
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), v6_peer, None)
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), v6_peer, None, None)
             .await
             .unwrap();
         assert_eq!(count("natt_9f_proof"), 2);
@@ -3743,7 +3798,7 @@ mod registration_tests {
         );
 
         // Replaying IPv6 counter 3 over IPv4 must be rejected by the shared counter.
-        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), v4_other, None)
+        srv.dispatch(OP_SERVER_NATT_KEEPALIVE, &proof(3, mac(&token, &uh, 3)), v4_other, None, None)
             .await
             .unwrap();
         assert_eq!(count("natt_9f_proof_replay"), 2);
@@ -3807,12 +3862,14 @@ mod registration_tests {
             state: Arc::clone(&state),
             socket: ping_sock,
             seckey,
+            pktinfo_enabled: false,
         };
         let obf_srv = UdpServer {
             cfg: Arc::clone(&cfg),
             state: Arc::clone(&state),
             socket: obf_sock,
             seckey,
+            pktinfo_enabled: false,
         };
         let h_ping = tokio::spawn(async move { ping_srv.run().await });
         let h_obf = tokio::spawn(async move { obf_srv.run().await });
@@ -3933,6 +3990,7 @@ mod registration_tests {
             state: Arc::clone(&state),
             socket: srv_sock,
             seckey: [0; 16],
+            pktinfo_enabled: false,
         };
 
         let challenge: u32 = 0x1234_F0FF; // new-format request marker
@@ -3943,7 +4001,7 @@ mod registration_tests {
             client_addr: SocketAddr,
         ) -> (u32, Vec<crate::proto::Tag>) {
             let mut buf = [0u8; 512];
-            srv.handle_server_desc(&challenge.to_le_bytes(), client_addr, None)
+            srv.handle_server_desc(&challenge.to_le_bytes(), client_addr, None, None)
                 .await
                 .unwrap();
             let (n, _) = tokio::time::timeout(
@@ -4048,6 +4106,7 @@ mod registration_tests {
             state: Arc::clone(&state),
             socket: obf_sock,
             seckey,
+            pktinfo_enabled: false,
         };
         let handle = tokio::spawn(async move { srv.run().await });
 
@@ -4138,6 +4197,7 @@ mod registration_tests {
             state: Arc::clone(&state),
             socket: srv_sock,
             seckey,
+            pktinfo_enabled: false,
         };
         let handle = tokio::spawn(async move { srv.run().await });
 
@@ -4358,6 +4418,7 @@ mod registration_tests {
             state,
             socket: sock,
             seckey,
+            pktinfo_enabled: false,
         };
         let handle = tokio::spawn(async move { srv.run().await });
 
@@ -4392,6 +4453,7 @@ mod registration_tests {
             state: Arc::new(ServerState::for_test()),
             socket: ping_sock,
             seckey,
+            pktinfo_enabled: false,
         };
         let ping_handle = tokio::spawn(async move { ping_srv.run().await });
         client2.send_to(&ping_pkt, ping_addr).await.unwrap();
@@ -4685,6 +4747,70 @@ mod registration_tests {
             assert!(run(t("2")).is_empty());
             assert!(run(t("the")).is_empty());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wildcard_udp_server_preserves_queried_ipv4_on_all_direct_replies() {
+        let cfg = Arc::new(crate::config::Config::minimal_test_config());
+        let state = Arc::new(ServerState::for_test());
+        let fh = [0x94u8; 16];
+        state.add_file_with_source(
+            fh,
+            4096,
+            "multihome_sample_file.bin".into(),
+            ([0x12; 16], std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1)), 4662, true),
+        );
+
+        let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+        let pktinfo_enabled = crate::server::udp_pktinfo::enable_ipv4_pktinfo(&sock);
+        assert!(pktinfo_enabled);
+        let port = sock.local_addr().unwrap().port();
+        let srv = UdpServer {
+            cfg,
+            state,
+            socket: sock,
+            seckey: [0x94u8; 16],
+            pktinfo_enabled,
+        };
+        let handle = tokio::spawn(async move { srv.run().await });
+
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 2048];
+        let a = std::net::Ipv4Addr::new(127, 0, 0, 1);
+        let b = std::net::Ipv4Addr::new(127, 0, 0, 2);
+
+        // Alternating status (0x96), description (0xA2), sources (0x9A), and deferred search (0x98).
+        let stat_req = [PROTO_EDONKEY, OP_GLOB_SERVSTATREQ, 0x01, 0x02, 0x03, 0x04];
+        let desc_req = [PROTO_EDONKEY, OP_SERVER_DESC_REQ, 0xFF, 0xF0, 0x11, 0x22];
+        let mut src_req = vec![PROTO_EDONKEY, OP_GLOB_GETSOURCES];
+        src_req.extend_from_slice(&fh);
+        let term = b"multihome";
+        let mut search_req = vec![PROTO_EDONKEY, OP_GLOB_SEARCHREQ, 0x01];
+        search_req.extend_from_slice(&(term.len() as u16).to_le_bytes());
+        search_req.extend_from_slice(term);
+
+        for (name, pkt, expected_op) in [
+            ("servstat", stat_req.as_slice(), OP_GLOB_SERVSTATRES),
+            ("desc", desc_req.as_slice(), OP_SERVER_DESC_RES),
+            ("sources", src_req.as_slice(), OP_GLOB_FOUNDSOURCES),
+            ("search", search_req.as_slice(), OP_GLOB_SEARCHRES),
+        ] {
+            for dst in [b, a, b] {
+                cli.send_to(pkt, SocketAddr::from((dst, port))).await.unwrap();
+                let (n, from) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    cli.recv_from(&mut buf),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{name} reply timeout for {dst}"))
+                .unwrap();
+                assert!(n >= 2 && buf[0] == PROTO_EDONKEY && buf[1] == expected_op, "{name} bad opcode");
+                assert_eq!(from.ip(), std::net::IpAddr::V4(dst), "{name} reply source mismatch");
+                assert_eq!(from.port(), port, "{name} reply port mismatch");
+            }
+        }
+        handle.abort();
     }
 }
 

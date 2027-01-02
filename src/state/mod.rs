@@ -250,6 +250,11 @@ impl Source {
     }
 
     #[inline]
+    pub fn set_port(&mut self, port: u16) {
+        self.port = port;
+    }
+
+    #[inline]
     pub fn complete(&self) -> bool {
         self.complete
     }
@@ -2332,6 +2337,41 @@ impl ServerState {
                 if let Some(name) = self.file_slab.tombstone_if_sourceless(*fid) {
                     self.keyword_index.remove_file(*fid, &name);
                 }
+            }
+        }
+        self.smart_sources.invalidate_hashes(&touched_hashes);
+    }
+
+    /// Update `(ipv4, port)` for all live files currently published by
+    /// `user_hash` and invalidate affected `smart_sources` cache entries
+    /// (issue #92). When `invalidate_even_if_same` is true (e.g. LowID →
+    /// HighID promotion), cache entries are invalidated even if the endpoint
+    /// tuple did not change so cached replies drop the retired LowID.
+    pub fn update_source_endpoint_of(
+        &self,
+        user_hash: &UserHash,
+        ip: IpAddr,
+        port: u16,
+        invalidate_even_if_same: bool,
+    ) {
+        let file_ids: Vec<file_id::FileId> = match self.user_files.get(user_hash) {
+            Some(set) => set.iter().copied().collect(),
+            None => return,
+        };
+        let ipv4 = match ip {
+            IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
+            IpAddr::V6(_) => 0,
+        };
+        let mut touched_hashes: Vec<FileHash> = Vec::new();
+        for fid in file_ids {
+            if let Some(h) = self.file_slab.update_user_source_endpoint(
+                fid,
+                user_hash,
+                ipv4,
+                port,
+                invalidate_even_if_same,
+            ) {
+                touched_hashes.push(h);
             }
         }
         self.smart_sources.invalidate_hashes(&touched_hashes);

@@ -2,6 +2,40 @@
 
 Earlier releases are described in their release commit messages.
 
+## 0.9.95
+
+### In-session IPv4 firewall/port recheck (issue #92)
+
+- **Negotiated `OP_RECHECKFIREWALL` (`0x27`):** Added
+  `SRVFLG_FIREWALL_RECHECK` (`0x0080_0000`) to `OP_IDCHANGE` TCP flags (never
+  set in UDP status flags) and wired `OP_RECHECKFIREWALL` (`<tcp_port u16 LE>`,
+  or empty / `0` for the current session port) behind
+  `network.firewall_recheck` (default `true`) and
+  `network.firewall_recheck_interval_secs` (default `120`).
+- **Identity-verified & session-bound transition (`server::firewall_recheck`):**
+  Probes run off the connection task using `OP_HELLO`/`OP_HELLOANSWER` user-hash
+  verification (respecting `CAPABLE_REQUIRECRYPT` with no plaintext fallback),
+  share `admission.probes`, reject IPv6 / `.0` IPv4 / non-matching hashes, and
+  bind completion to `same_session` + generation token. LowID → HighID
+  promotion retires the old LowID mapping, decrements `lowid_count_cached`,
+  clears old LowID NAT state, updates published sources
+  (`update_source_endpoint_of`), and invalidates `smart_sources`; HighID port
+  changes update sources and invalidate prior IPv6 reachability verification;
+  failed checks never demote an existing HighID.
+- **Shared `OP_IDCHANGE` builder:** Extracted `login::build_idchange()` so
+  login and recheck replies stay identical.
+
+### Multihomed IPv4 UDP source preservation (issue #94)
+
+- **Linux `IP_PKTINFO` capture and reply pinning (`server::udp_pktinfo`):**
+  Enabled on wildcard (`0.0.0.0`) IPv4 UDP listeners only (explicit binds and
+  IPv6 listeners remain unchanged on `recv_from`/`send_to`). Each admitted
+  datagram carries its local arrival IPv4 unicast address through status
+  (`0x96`), description (`0xA2`), server list (`0xA0`/`0xA4`), sources
+  (`0x9A`/`0x94`), obfuscated ping, and deferred search (`0x98`/`0x92`/`0x90`)
+  replies. Refused pinned sends (e.g. removed address) fall back once to
+  unpinned `send_to` and increment `udp_reply_src_pin_failed`.
+
 ## 0.9.94
 
 ### Search regression & rating update hotfixes (issues #88, #89)

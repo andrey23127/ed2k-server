@@ -227,110 +227,8 @@ pub fn build_welcome_batch_with(
     let live = state.live_cfg.load();
     let mut frames = Vec::new();
 
-    // 1. IDCHANGE — 20-byte payload, format required by eMule 0.49c ServerSocket.cpp:
-    //   [0-3]   client_id          (LoginAnswer_Struct.clientid)
-    //   [4-7]   tcp_flags          (read at offset sizeof(LoginAnswer_Struct)=4)
-    //   [8-11]  filler             (eMule skips bytes 8-11)
-    //   [12-15] the CLIENT's address as we see it (eMule reads packet+12 —
-    //           see `reported_client_ip`; NOT our own IP, issue #17)
-    //   [16-19] obfuscation_tcp_port (eMule reads packet+16 as u32)
-    //
-    // eMule's check: `if (size >= 20)` before reading IP+obfport — payload
-    // MUST be at least 20 bytes or obfuscation port is never set.
-    //
-    // tcp_flags — exact eMule 0.49c SRV_TCPFLG_* bits (from server.h):
-    //   0x0001 COMPRESSION    — zlib support; ALSO makes eMule send 0xFB/0xFC
-    //                          client_ids in OFFERFILES (complete/partial marker)
-    //   0x0008 NEWTAGS
-    //   0x0010 UNICODE
-    //   0x0080 TYPETAGINTEGER
-    //   0x0100 LARGEFILES
-    //   0x0400 TCPOBFUSCATION — required (with non-zero obf port) for "Obfuscation: Yes"
-    //   = 0x059D (0x0040 RELATEDSEARCH intentionally cleared, issue #79)
-    {
-        const SRV_TCPFLG_COMPRESSION: u32 = 0x0001;
-        const SRV_TCPFLG_NEWTAGS: u32 = 0x0008;
-        const SRV_TCPFLG_UNICODE: u32 = 0x0010;
-        const SRV_TCPFLG_TYPETAGINTEGER: u32 = 0x0080;
-        const SRV_TCPFLG_LARGEFILES: u32 = 0x0100;
-        const SRV_TCPFLG_TCPOBFUSCATION: u32 = 0x0400;
-
-        let reported_ip = reported_client_ip(
-            client.ip,
-            client.is_high_id,
-            client.assigned_id,
-            &live.server.this_ip,
-        );
-        //   0x4000 IPV6           — added only when the server actually speaks it
-        let mut tcp_flags: u32 = SRV_TCPFLG_COMPRESSION
-            | SRV_TCPFLG_NEWTAGS
-            | SRV_TCPFLG_UNICODE
-            | SRV_TCPFLG_TYPETAGINTEGER
-            | SRV_TCPFLG_LARGEFILES
-            | SRV_TCPFLG_TCPOBFUSCATION;
-        // LowID hole punch is always on: say so (issue #35).
-        tcp_flags |= crate::proto::opcodes::SRVFLG_LOWID_HOLEPUNCH;
-        // Lugdunum's NAT callback, beside it (issue #39). Lugdunum sets the
-        // same bit (its flags read 0x17F9).
-        if live.network.lugdunum_natt {
-            tcp_flags |= crate::server::lugdunum_natt::SRVCAP_NATTRAVERSAL;
-        }
-        // The hole-punch extension (issue #39), which builds on both.
-        if crate::server::holepunch::extension_enabled(&live) {
-            tcp_flags |= crate::proto::opcodes::SRVFLG_HOLEPUNCH_EXT;
-        }
-        if live.network.ipv6_publish_sources {
-            // ⚠ 0x4000 server→client. The client→server capability bit is
-            //   0x1000 in CT_SERVER_FLAGS — a different word in a different
-            //   packet. The asymmetry is deliberate in the published spec and is
-            //   the single easiest thing to get backwards here.
-            //
-            // Announced from `ipv6_publish_sources` rather than from
-            // `ipv6_enabled`: the bit tells a client it may receive inline IPv6
-            // sources, and a server that accepts IPv6 logins but publishes no v6
-            // sources would be claiming something it does not do.
-            tcp_flags |= SRV_TCPFLG_IPV6;
-            // And the in-session update opcode (issue #34), on its own bit.
-            tcp_flags |= crate::proto::opcodes::SRVFLG_IPV6_UPDATE;
-            // And the dial-back of the client's IPv6 (issue #43).
-            if crate::server::ipv6_probe::active(state) {
-                tcp_flags |= crate::proto::opcodes::SRVFLG_IPV6_PROBE;
-            }
-        }
-
-        let mut payload = BytesMut::with_capacity(20);
-        payload.put_u32_le(client.assigned_id); // [0-3]   client_id
-        payload.put_u32_le(tcp_flags); // [4-7]   tcp_flags
-                                       // [8-11] AUX PORT — the server's "standard" TCP port.
-                                       //
-                                       // This is NOT a filler. eMule skips these bytes (it reads the reported IP
-                                       // straight from packet+12), but aMule reads them as the aux-port field and
-                                       // does `cur_server->SetPort(ConnPort)` — and CServer::realport is a uint16,
-                                       // so whatever we put here gets truncated to 16 bits and BECOMES the server's
-                                       // port in the client's list. We used to put client_id here, so every aMule
-                                       // session rewrote our port to `assigned_id & 0xFFFF`: client id 1968999842
-                                       // showed up as port 36258, the next session as 34750, and so on — the
-                                       // "phantom clones of our server on random ports" that only ever appeared in
-                                       // aMule. The field means "if the client logged in on an auxiliary port, here
-                                       // is the standard port to advertise", so send our real TCP port. aMule then
-                                       // sets the port to what it already is (no-op) and eMule is unaffected.
-        payload.put_u32_le(cfg.network.tcp_port as u32); // [8-11]  aux/standard port
-        payload.put_u32_le(reported_ip); // [12-15] the client's own address
-        payload.put_u32_le(cfg.network.tcp_port as u32); // [16-19] obfuscation_tcp_port
-        // [20-23] Lugdunum's NAT callback (issue #39), only for a client that
-        // set 0x1000 at login, as Lugdunum sends it: the client's TCP port as
-        // we see it — the source port of its connection for a LowID, its own
-        // listening port for a HighID. eMule and aMule read IDCHANGE up to
-        // byte 20 and ignore the rest, so a client that set the bit for
-        // something else (an early IPv6 extension did) is not disturbed.
-        if live.network.lugdunum_natt
-            && client.server_flags & crate::server::lugdunum_natt::SRVCAP_NATTRAVERSAL != 0
-        {
-            let port = if client.is_high_id || tcp_src_port == 0 { client.port } else { tcp_src_port };
-            payload.put_u32_le(port as u32);
-        }
-        frames.push(Frame::new(OP_IDCHANGE, payload.to_vec()));
-    }
+    // 1. IDCHANGE — 20-byte payload (24 bytes with Lugdunum NAT-T).
+    frames.push(build_idchange(cfg, state, client, tcp_src_port));
     // 2. SERVERSTATUS — current users, files
     {
         let mut payload = BytesMut::with_capacity(8);
@@ -369,6 +267,97 @@ pub fn build_welcome_batch_with(
     }
 
     frames
+}
+
+/// Build `OP_IDCHANGE` for login and in-session `OP_RECHECKFIREWALL` updates
+/// (issue #92) so both paths emit the exact same layout and negotiated flags.
+pub(crate) fn build_idchange(
+    cfg: &Config,
+    state: &ServerState,
+    client: &ClientHandle,
+    tcp_src_port: u16,
+) -> Frame {
+    const SRV_TCPFLG_COMPRESSION: u32 = 0x0001;
+    const SRV_TCPFLG_NEWTAGS: u32 = 0x0008;
+    const SRV_TCPFLG_UNICODE: u32 = 0x0010;
+    const SRV_TCPFLG_TYPETAGINTEGER: u32 = 0x0080;
+    const SRV_TCPFLG_LARGEFILES: u32 = 0x0100;
+    const SRV_TCPFLG_TCPOBFUSCATION: u32 = 0x0400;
+
+    let live = state.live_cfg.load();
+    let reported_ip = reported_client_ip(
+        client.ip,
+        client.is_high_id,
+        client.assigned_id,
+        &live.server.this_ip,
+    );
+    //   = 0x059D (0x0040 RELATEDSEARCH intentionally cleared, issue #79)
+    let mut tcp_flags: u32 = SRV_TCPFLG_COMPRESSION
+        | SRV_TCPFLG_NEWTAGS
+        | SRV_TCPFLG_UNICODE
+        | SRV_TCPFLG_TYPETAGINTEGER
+        | SRV_TCPFLG_LARGEFILES
+        | SRV_TCPFLG_TCPOBFUSCATION;
+    // LowID hole punch is always on: say so (issue #35).
+    tcp_flags |= crate::proto::opcodes::SRVFLG_LOWID_HOLEPUNCH;
+    // Lugdunum's NAT callback, beside it (issue #39). Lugdunum sets the
+    // same bit (its flags read 0x17F9).
+    if live.network.lugdunum_natt {
+        tcp_flags |= crate::server::lugdunum_natt::SRVCAP_NATTRAVERSAL;
+    }
+    // The hole-punch extension (issue #39), which builds on both.
+    if crate::server::holepunch::extension_enabled(&live) {
+        tcp_flags |= crate::proto::opcodes::SRVFLG_HOLEPUNCH_EXT;
+    }
+    if live.network.ipv6_publish_sources {
+        // ⚠ 0x4000 server→client. The client→server capability bit is
+        //   0x1000 in CT_SERVER_FLAGS — a different word in a different
+        //   packet. The asymmetry is deliberate in the published spec and is
+        //   the single easiest thing to get backwards here.
+        //
+        // Announced from `ipv6_publish_sources` rather than from
+        // `ipv6_enabled`: the bit tells a client it may receive inline IPv6
+        // sources, and a server that accepts IPv6 logins but publishes no v6
+        // sources would be claiming something it does not do.
+        tcp_flags |= SRV_TCPFLG_IPV6;
+        // And the in-session update opcode (issue #34), on its own bit.
+        tcp_flags |= crate::proto::opcodes::SRVFLG_IPV6_UPDATE;
+        // And the dial-back of the client's IPv6 (issue #43).
+        if crate::server::ipv6_probe::active(state) {
+            tcp_flags |= crate::proto::opcodes::SRVFLG_IPV6_PROBE;
+        }
+    }
+    // In-session IPv4 firewall/port recheck (issue #92). TCP flags only.
+    if live.network.firewall_recheck {
+        tcp_flags |= crate::proto::opcodes::SRVFLG_FIREWALL_RECHECK;
+    }
+
+    let mut payload = BytesMut::with_capacity(24);
+    payload.put_u32_le(client.assigned_id); // [0-3]   client_id
+    payload.put_u32_le(tcp_flags); // [4-7]   tcp_flags
+                                   // [8-11] AUX PORT — the server's "standard" TCP port.
+                                   //
+                                   // This is NOT a filler. eMule skips these bytes (it reads the reported IP
+                                   // straight from packet+12), but aMule reads them as the aux-port field and
+                                   // does `cur_server->SetPort(ConnPort)` — and CServer::realport is a uint16,
+                                   // so whatever we put here gets truncated to 16 bits and BECOMES the server's
+                                   // port in the client's list.
+    payload.put_u32_le(cfg.network.tcp_port as u32); // [8-11]  aux/standard port
+    payload.put_u32_le(reported_ip); // [12-15] the client's own address
+    payload.put_u32_le(cfg.network.tcp_port as u32); // [16-19] obfuscation_tcp_port
+    // [20-23] Lugdunum's NAT callback (issue #39), only for a client that
+    // set 0x1000 at login.
+    if live.network.lugdunum_natt
+        && client.server_flags & crate::server::lugdunum_natt::SRVCAP_NATTRAVERSAL != 0
+    {
+        let port = if client.is_high_id || tcp_src_port == 0 {
+            client.port
+        } else {
+            tcp_src_port
+        };
+        payload.put_u32_le(port as u32);
+    }
+    Frame::new(OP_IDCHANGE, payload.to_vec())
 }
 
 /// Does this client get OP_SERVERIDENT in the login batch?
@@ -1005,9 +994,9 @@ pub(crate) async fn highid_identity_answer(
 /// What the server presents of itself in the identity probe's OP_HELLO.
 #[derive(Clone, Copy)]
 pub(crate) struct HighIdProbeIdent {
-    ours: [u8; 16],
-    our_id: u32,
-    our_port: u16,
+    pub(crate) ours: [u8; 16],
+    pub(crate) our_id: u32,
+    pub(crate) our_port: u16,
 }
 
 impl HighIdProbeIdent {
@@ -1033,7 +1022,7 @@ impl HighIdProbeIdent {
 
 /// What one identity probe found, as far as the HighID check cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HighIdCheck {
+pub(crate) enum HighIdCheck {
     /// The client that logged in answered (type markers aside).
     Same,
     /// Another client answered: the port is forwarded to someone else.
@@ -1045,7 +1034,7 @@ enum HighIdCheck {
 /// Count one identity-probe outcome and classify it. `marking` says the caller
 /// acts on a wrong hash (sets a mark), so the mismatch record says which of
 /// the two modes produced it.
-fn record_highid_outcome(
+pub(crate) fn record_highid_outcome(
     obs: &crate::state::HighIdObserve,
     ip: IpAddr,
     port: u16,
